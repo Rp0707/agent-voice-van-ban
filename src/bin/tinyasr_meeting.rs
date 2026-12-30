@@ -1074,7 +1074,7 @@ fn parse_cli() -> CliConfig {
                      \x20 --host <ADDR>          Bind address (default: 127.0.0.1)\n\
                      \x20 --port, -p <PORT>      HTTP/WebSocket port (default: 8787)\n\
                      \x20 --models-dir <DIR>     Directory containing .tzf(.gz) & silero_vad.onnx(.gz) (default: models)\n\
-                     \x20 --models, -m <LIST>    Comma-separated ASR models (default: vi.tzf.gz,en-es-it-pt.tzf.gz)\n\
+                     \x20 --models, -m <LIST>    Preloaded models, or 'all' (other models in dir auto-load on demand!)\n\
                      \x20 --threads, -t <N>      Inference worker threads (default: 4)\n\
                      \x20 --default-lang <CODE>  Fallback language code (default: vi if loaded, else en)"
                 );
@@ -1085,7 +1085,7 @@ fn parse_cli() -> CliConfig {
     }
 
     if models.is_empty() {
-        for candidate in ["vi.tzf.gz", "en-es-it-pt.tzf.gz"] {
+        for candidate in ["vi.tzf.gz", "en-ru-uk.tzf.gz", "en-es-it-pt.tzf.gz"] {
             if models_dir.join(candidate).exists() {
                 models.push(candidate.to_string());
             }
@@ -1124,7 +1124,7 @@ fn main() {
     }
 
     eprintln!(
-        "[tinyasr-meeting] Loading models {:?} from '{}' (threads={})...",
+        "[tinyasr-meeting] Preloading hot models {:?} + indexing all models in '{}' (threads={})...",
         cfg.models,
         cfg.models_dir.display(),
         cfg.threads
@@ -1148,8 +1148,9 @@ fn main() {
         has_lid: pool.has_lid(),
     });
     eprintln!(
-        "[tinyasr-meeting] Ready! Supported languages: {:?} | Auto-LID: {} | Default: {}",
-        meta.supported_langs,
+        "[tinyasr-meeting] Ready! {} languages active ({} hot models in RAM + on-demand lazy loader) | Auto-LID: {} | Default: {}",
+        meta.supported_langs.len(),
+        pool.preloaded_model_count(),
         meta.has_lid,
         pool.default_lang()
     );

@@ -441,7 +441,20 @@ code.endpoint {
       partials.set(p.speaker_id, p);
     }
     if (Array.isArray(snap.supported_langs) && snap.supported_langs.length > 0) {
-      langsBadge.textContent = "Ngôn ngữ: " + snap.supported_langs.join(", ");
+      langsBadge.textContent = `${snap.supported_langs.length} ngôn ngữ sẵn sàng (vi, en, ja, ko, zh, fr, ru…)`;
+      langsBadge.title = snap.supported_langs.join(", ");
+      const sel = document.getElementById("capLang");
+      const prev = sel.value;
+      const existing = new Set(["auto-turn", "auto", "vi", "en"]);
+      for (const code of snap.supported_langs) {
+        if (!existing.has(code) && !sel.querySelector(`option[value="${code}"]`)) {
+          const opt = document.createElement("option");
+          opt.value = code;
+          opt.textContent = code;
+          sel.appendChild(opt);
+        }
+      }
+      sel.value = prev;
     }
     if (snap.title) document.getElementById("ctxTitle").value = snap.title;
     if (snap.agenda) document.getElementById("ctxAgenda").value = snap.agenda;

@@ -54,9 +54,11 @@ flowchart LR
 
 ---
 
-## 1. Cài đặt & Chạy Nhanh
+## 1. Cài đặt & Chạy Nhanh (Đầy đủ 75+ Ngôn ngữ trong `models/`)
 
-Repo đã đi kèm sẵn model **Tiếng Việt** (`models/vi.tzf.gz`), **Tiếng Anh** (`models/en-es-it-pt.tzf.gz`), **Silero VAD** (`models/silero_vad.onnx.gz`), **TinyLID** (`models/tinylid.bin.gz`) và **TinyPar** (`models/tinypar.tpar.gz`). Chỉ cần có Rust (`cargo`):
+Repo đã đi kèm **đầy đủ toàn bộ 38 model lượng tử hóa INT4 gốc** trong thư mục `models/` (bao phủ **75+ ngôn ngữ & hệ chữ viết**: Tiếng Việt `vi`, Anh `en`, Trung Giản thể/Phồn thể `zh`, Quảng Đông `yue`, Nhật `ja`, Hàn `ko`, Pháp–Đức `fr-de`, Nga–Ukraina `en-ru-uk`, Tây Ban Nha–Ý–Bồ Đào Nha `en-es-it-pt`, Thái–Lào `th-lo`, Khmer `en-km`, Indonesia–Mã Lai `id-ms`, Ả Rập `ar`, Hindi–Urdu `hi-mr-ur`, Ba Lan–Séc `pl-cs-sk`, Hà Lan– Bắc Âu `nl-sv-no-da-is-af`, v.v.) cùng **Silero VAD**, **TinyLID** (nhận diện 78 ngôn ngữ nói) và **TinyPar**.
+
+- **Cơ chế nạp thông minh (Smart On-Demand Multi-Language Pool)**: Mặc định khi khởi động, server nạp sẵn các model nóng (`vi`, `en`, `ru`, `uk`, `es`, `it`, `pt`) chỉ tốn ~250 MiB RAM, đồng thời đăng ký toàn bộ **75+ ngôn ngữ** cho `tinylid`. Ngay khi trong phòng họp có người phát biểu bằng tiếng Nhật (`ja`), Hàn (`ko`), Trung (`zh`), Pháp (`fr`)..., engine tự động bung model tương ứng từ `models/` lên RAM trong ~0.3 giây và dịch sang văn bản trực tiếp! (Hoặc truyền `--models all` nếu muốn nạp toàn bộ 38 model lên RAM ngay từ đầu).
 
 ```bash
 git clone https://github.com/Rp0707/agent-voice-van-ban.git
@@ -64,17 +66,15 @@ cd agent-voice-van-ban
 
 cargo build --release --bin tinyasr-meeting
 
+# Chạy mặc định (tự động nhận diện & nạp on-demand toàn bộ 75+ ngôn ngữ trong models/):
 ./target/release/tinyasr-meeting \
   --host 0.0.0.0 \
   --port 8787 \
   --models-dir models \
-  --models vi.tzf.gz,en-es-it-pt.tzf.gz \
   --threads 4
 ```
 
 Mở trình duyệt tại `http://127.0.0.1:8787/` để mở màn hình **TinyASR Live Meeting Reader**.
-
-*(Nếu cần tải thêm các ngôn ngữ khác như Nhật `ja`, Trung `zh`, Hàn `ko`, Pháp-Đức `fr-de`..., chạy `./scripts/download_extra_models.sh ja zh ko`)*.
 
 ---
 

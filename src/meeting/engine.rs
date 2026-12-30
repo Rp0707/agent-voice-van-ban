@@ -87,15 +87,73 @@ pub fn json_escape(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Shared immutable pool of ASR language models, Silero VAD, `tinylid`, and `tinypar`.
+/// Complete catalog mapping `tinyasr` `.tzf` model basenames to the language codes they serve (75+ languages).
+pub const MODEL_CATALOG: &[(&str, &[&str])] = &[
+    ("vi", &["vi"]),
+    ("en-ru-uk", &["en", "ru", "uk"]),
+    ("en-es-it-pt", &["en", "es", "it", "pt"]),
+    ("zh", &["zh-Hans", "zh-Hant"]),
+    ("yue", &["yue"]),
+    ("ja", &["ja", "ja-Hira", "ja-Kana"]),
+    ("ko", &["ko"]),
+    ("fr-de", &["fr", "de"]),
+    ("th-lo", &["th", "lo"]),
+    ("id-ms", &["id", "ms"]),
+    ("en-km", &["km"]),
+    ("my", &["my"]),
+    ("ar", &["ar", "ar-EG", "ar-Levantine", "ar-Gulf", "ar-IQ", "ar-MA", "ar-DZ", "ar-TN", "ar-LY", "ar-SD", "ar-YE", "ar-MR"]),
+    ("hi-mr-ur", &["hi", "hi-Deva", "mr", "mr-Deva", "ur"]),
+    ("bn", &["bn"]),
+    ("gu-bn-pa-si-or-as", &["gu", "bn", "pa", "si", "or", "as"]),
+    ("ta-te-kn-ml", &["ta", "te", "kn", "ml"]),
+    ("fa", &["fa"]),
+    ("tr-az", &["tr", "az"]),
+    ("nl-sv-no-da-is-af", &["nl", "sv", "no-Bokmål", "no-Nynorsk", "da", "is", "af"]),
+    ("pl-cs-sk", &["pl", "cs", "sk"]),
+    ("bg-sr-hr-bs-sl-mk", &["bg", "sr", "sr_latn", "hr", "bs", "sl", "mk"]),
+    ("hu-fi-et", &["hu", "fi", "et"]),
+    ("ro-sq", &["ro", "sq"]),
+    ("el", &["el"]),
+    ("he", &["he"]),
+    ("lt-lv", &["lt", "lv"]),
+    ("ka-hy", &["ka", "hy"]),
+    ("kk-ky", &["kk", "ky"]),
+    ("uz", &["uz-Latn", "uz-Latin-Russian", "uz-Cyrl"]),
+    ("ku", &["ku-Kurmanji", "ku-Sorani"]),
+    ("tt-ba", &["tt", "ba"]),
+    ("mn", &["mn"]),
+    ("tg", &["tg"]),
+    ("tk", &["tk"]),
+    ("am", &["am"]),
+    ("be", &["be"]),
+];
+
+#[cfg(feature = "std")]
+struct LazyRegistry {
+    dir: std::path::PathBuf,
+    vad_bytes: Vec<u8>,
+    para_bytes: Option<Vec<u8>>,
+    threads: usize,
+    /// Normalized language key -> `(model_file_path, canonical_code)`.
+    lazy_files: BTreeMap<String, (std::path::PathBuf, String)>,
+    /// Model file path -> already-loaded leaked `&'static Models`.
+    loaded_files: BTreeMap<std::path::PathBuf, &'static Models>,
+    /// Normalized language key -> `(&'static Models, canonical_code)` populated after lazy load.
+    resolved: BTreeMap<String, (&'static Models, String)>,
+}
+
+/// Shared pool of ASR language models (preloaded + on-demand lazy loading across all 75 languages),
+/// Silero VAD, `tinylid`, and `tinypar`.
 pub struct ModelPool {
     models: Vec<Models>,
-    /// Lowercase language code -> `(model_index, canonical_model_lang_code)`.
+    /// Lowercase language code -> `(model_index, canonical_model_lang_code)` for eagerly loaded models.
     lang_map: BTreeMap<String, (usize, String)>,
-    /// Ordered unique candidate codes across all loaded models for `tinylid::detect`.
+    /// Ordered unique candidate codes across all available models (preloaded + lazy on disk) for `tinylid::detect`.
     candidates: Vec<String>,
     lid: Option<LidModel>,
     default_lang: String,
+    #[cfg(feature = "std")]
+    lazy: Option<std::sync::Mutex<LazyRegistry>>,
 }
 
 impl ModelPool {
@@ -177,11 +235,14 @@ impl ModelPool {
             candidates,
             lid,
             default_lang,
+            #[cfg(feature = "std")]
+            lazy: None,
         })
     }
 
-    /// Loads selected `.tzf` / `.tzf.gz` model files from a directory alongside `silero_vad.onnx(.gz)`,
-    /// optional `tinylid.bin(.gz)`, and optional `tinypar.tpar(.gz)`.
+    /// Loads selected `.tzf` / `.tzf.gz` model files eagerly from `dir`, AND indexes every other `.tzf(.gz)` model
+    /// present in `dir` (all 75 languages in [`MODEL_CATALOG`]) for automatic zero-config on-demand loading!
+    /// Pass `&["all"]` in `asr_filenames` to preload every model in `dir` upfront.
     #[cfg(feature = "std")]
     pub fn load_from_dir(
         dir: impl AsRef<std::path::Path>,
@@ -206,36 +267,99 @@ impl ModelPool {
         let lid_raw = find_file(&["tinylid.bin", "tinylid.bin.gz"]);
         let para_raw = find_file(&["tinypar.tpar", "tinypar.tpar.gz"]);
 
-        let mut loaded_blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(asr_filenames.len());
-        for &name in asr_filenames {
-            let candidates = [
-                name.to_string(),
-                alloc::format!("{name}.tzf"),
-                alloc::format!("{name}.tzf.gz"),
-            ];
-            let mut found = None;
-            for c in &candidates {
-                let p = dir.join(c);
+        let resolve_model_path = |stem_or_name: &str| -> Option<std::path::PathBuf> {
+            for cand in [
+                stem_or_name.to_string(),
+                alloc::format!("{stem_or_name}.tzf"),
+                alloc::format!("{stem_or_name}.tzf.gz"),
+            ] {
+                let p = dir.join(&cand);
                 if p.exists() {
-                    found = Some((
-                        c.clone(),
-                        std::fs::read(&p).map_err(|e| alloc::format!("cannot read {}: {e}", p.display()))?,
-                    ));
-                    break;
+                    return Some(p);
                 }
             }
-            let pair = found.ok_or_else(|| alloc::format!("ASR model '{name}' not found in {}", dir.display()))?;
-            loaded_blobs.push(pair);
+            None
+        };
+
+        let preload_all = asr_filenames.iter().any(|s| s.trim().eq_ignore_ascii_case("all"));
+        let mut eager_paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+
+        if preload_all {
+            for &(stem, _) in MODEL_CATALOG {
+                if let Some(p) = resolve_model_path(stem) {
+                    if !eager_paths.iter().any(|(_, ep)| ep == &p) {
+                        eager_paths.push((stem.to_string(), p));
+                    }
+                }
+            }
+        } else {
+            for &name in asr_filenames {
+                let p = resolve_model_path(name)
+                    .ok_or_else(|| alloc::format!("ASR model '{name}' not found in {}", dir.display()))?;
+                if !eager_paths.iter().any(|(_, ep)| ep == &p) {
+                    eager_paths.push((name.to_string(), p));
+                }
+            }
+        }
+
+        let mut loaded_blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(eager_paths.len());
+        for (label, p) in &eager_paths {
+            let bytes = std::fs::read(p).map_err(|e| alloc::format!("cannot read {}: {e}", p.display()))?;
+            loaded_blobs.push((label.clone(), bytes));
         }
 
         let refs: Vec<(&str, &[u8])> = loaded_blobs.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-        Self::from_model_bytes(
+        let mut pool = Self::from_model_bytes(
             &refs,
             &vad_raw,
             lid_raw.as_deref(),
             para_raw.as_deref(),
             threads,
-        )
+        )?;
+
+        // Register all remaining .tzf(.gz) models in `dir` from MODEL_CATALOG for instant on-demand lazy loading!
+        let vad_uncompressed = decode_maybe_gz(&vad_raw).map_err(|e| alloc::format!("vad: {e}"))?;
+        let para_uncompressed = match para_raw {
+            Some(ref b) if !b.is_empty() => Some(decode_maybe_gz(b).map_err(|e| alloc::format!("tinypar: {e}"))?),
+            _ => None,
+        };
+        let mut lazy_files: BTreeMap<String, (std::path::PathBuf, String)> = BTreeMap::new();
+
+        for &(stem, codes) in MODEL_CATALOG {
+            let Some(path) = resolve_model_path(stem) else {
+                continue;
+            };
+            if eager_paths.iter().any(|(_, ep)| ep == &path) {
+                continue;
+            }
+            for &code in codes {
+                let canon = code.to_string();
+                let key = canon.to_ascii_lowercase().replace('_', "-");
+                if !pool.lang_map.contains_key(&key) && !lazy_files.contains_key(&key) {
+                    lazy_files.insert(key.clone(), (path.clone(), canon.clone()));
+                    pool.candidates.push(canon.clone());
+                }
+                if let Some(base) = key.split('-').next() {
+                    if !base.is_empty() && !pool.lang_map.contains_key(base) && !lazy_files.contains_key(base) {
+                        lazy_files.insert(base.to_string(), (path.clone(), canon));
+                    }
+                }
+            }
+        }
+
+        if !lazy_files.is_empty() {
+            pool.lazy = Some(std::sync::Mutex::new(LazyRegistry {
+                dir: dir.to_path_buf(),
+                vad_bytes: vad_uncompressed,
+                para_bytes: para_uncompressed,
+                threads,
+                lazy_files,
+                loaded_files: BTreeMap::new(),
+                resolved: BTreeMap::new(),
+            }));
+        }
+
+        Ok(pool)
     }
 
     pub fn set_default_lang(&mut self, lang: &str) -> Result<(), String> {
@@ -252,21 +376,93 @@ impl ModelPool {
         &self.candidates
     }
 
+    pub fn preloaded_model_count(&self) -> usize {
+        self.models.len()
+    }
+
     pub fn has_lid(&self) -> bool {
         self.lid.is_some()
     }
 
-    /// Resolves a language tag (e.g. `"vi"`, `"EN"`, `"uz"`) to its loaded `(&Models, canonical_code)`.
+    /// Resolves a language tag (e.g. `"vi"`, `"en"`, `"ja"`, `"ko"`, `"zh"`, `"fr"`) to its loaded `(&Models, canonical_code)`,
+    /// transparently decompressing and loading the corresponding `.tzf(.gz)` model on first use if needed!
     pub fn resolve_lang(&self, lang: &str) -> Result<(&Models, String), String> {
         let key = lang.trim().to_ascii_lowercase().replace('_', "-");
         if let Some((idx, canon)) = self.lang_map.get(&key) {
             return Ok((&self.models[*idx], canon.clone()));
         }
-        if let Some(base) = key.split('-').next() {
+        let base_opt = key.split('-').next().filter(|b| !b.is_empty());
+        if let Some(base) = base_opt {
             if let Some((idx, canon)) = self.lang_map.get(base) {
                 return Ok((&self.models[*idx], canon.clone()));
             }
         }
+
+        #[cfg(feature = "std")]
+        if let Some(ref lazy_mtx) = self.lazy {
+            let mut reg = match lazy_mtx.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let lookup_key = if reg.resolved.contains_key(&key) || reg.lazy_files.contains_key(&key) {
+                Some(key.clone())
+            } else {
+                base_opt
+                    .filter(|b| reg.resolved.contains_key(*b) || reg.lazy_files.contains_key(*b))
+                    .map(|b| b.to_string())
+            };
+
+            if let Some(k) = lookup_key {
+                if let Some((m_ref, canon)) = reg.resolved.get(&k) {
+                    return Ok((*m_ref, canon.clone()));
+                }
+                if let Some((path, _hint_canon)) = reg.lazy_files.get(&k).cloned() {
+                    let m_static: &'static Models = if let Some(&cached) = reg.loaded_files.get(&path) {
+                        cached
+                    } else {
+                        eprintln!(
+                            "[tinyasr-meeting] Lazy-loading model '{}' on demand for language '{}'...",
+                            path.strip_prefix(&reg.dir).unwrap_or(&path).display(),
+                            lang
+                        );
+                        let raw = std::fs::read(&path)
+                            .map_err(|e| alloc::format!("lazy load {}: {e}", path.display()))?;
+                        let asr = decode_maybe_gz(&raw)
+                            .map_err(|e| alloc::format!("lazy gunzip {}: {e}", path.display()))?;
+                        let mut m = Models::load(Files {
+                            asr: &asr,
+                            vad: &reg.vad_bytes,
+                        })
+                        .map_err(|e| alloc::format!("lazy parse {}: {e}", path.display()))?;
+                        if let Some(ref p) = reg.para_bytes {
+                            let _ = m.set_para(Some(p));
+                        }
+                        if reg.threads > 1 {
+                            m.set_threads(reg.threads);
+                        }
+                        let leaked: &'static Models = alloc::boxed::Box::leak(alloc::boxed::Box::new(m));
+                        reg.loaded_files.insert(path.clone(), leaked);
+                        for code in leaked.langs() {
+                            let c_str = code.to_string();
+                            let c_key = c_str.to_ascii_lowercase().replace('_', "-");
+                            reg.resolved.entry(c_key.clone()).or_insert((leaked, c_str.clone()));
+                            if let Some(b) = c_key.split('-').next() {
+                                if !b.is_empty() {
+                                    reg.resolved.entry(b.to_string()).or_insert((leaked, c_str));
+                                }
+                            }
+                        }
+                        leaked
+                    };
+                    if let Some((m_ref, canon)) = reg.resolved.get(&k) {
+                        return Ok((*m_ref, canon.clone()));
+                    }
+                    let first_canon = m_static.langs().first().copied().unwrap_or("en").to_string();
+                    return Ok((m_static, first_canon));
+                }
+            }
+        }
+
         Err(alloc::format!(
             "language '{lang}' is not loaded in ModelPool (available: {})",
             self.candidates.join(", ")
@@ -284,9 +480,7 @@ impl ModelPool {
             return (0, None);
         }
         let cand_refs: Vec<&str> = self.candidates.iter().map(|s| s.as_str()).collect();
-        let detected = lid.detect(audio_16k, &cand_refs).and_then(|(code, p)| {
-            self.resolve_lang(&code).ok().map(|(_, canon)| (canon, p))
-        });
+        let detected = lid.detect(audio_16k, &cand_refs).map(|(code, p)| (code, p));
         (voiced_len, detected)
     }
 }

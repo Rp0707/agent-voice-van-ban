@@ -10,7 +10,7 @@ pub mod gzip;
 
 pub use audio::{PcmFormat, StreamingResampler, decode_pcm_to_mono_f32, i16_to_mono_f32};
 pub use engine::{
-    ActivePartial, MeetingContext, MeetingEvent, MeetingRoom, ModelPool, TimedWord, Utterance,
-    format_timestamp_ms, join_words, json_escape,
+    ActivePartial, MODEL_CATALOG, MeetingContext, MeetingEvent, MeetingRoom, ModelPool, TimedWord,
+    Utterance, format_timestamp_ms, join_words, json_escape,
 };
 pub use gzip::{decode_maybe_gz, decompress_gzip, is_gzip};
