@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TinyASR Live Meeting Reader</title>
+<style>
+:root {
+  --bg: #0f1115;
+  --surface: #171a21;
+  --surface-2: #1f2430;
+  --border: #2b3242;
+  --text: #eef1f7;
+  --muted: #9aa3b8;
+  --faint: #646e85;
+  --accent: #4c8dff;
+  --accent-soft: rgba(76, 141, 255, 0.16);
+  --live: #10b981;
+  --live-soft: rgba(16, 185, 129, 0.14);
+  --danger: #ef4444;
+  --hl-bg: rgba(245, 158, 11, 0.25);
+  --hl-border: #f59e0b;
+  --font-scale: 17px;
+}
+[data-theme="light"] {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-2: #eef2f8;
+  --border: #d8dfeb;
+  --text: #161922;
+  --muted: #5b6478;
+  --faint: #8b94a8;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --live: #059669;
+  --live-soft: rgba(5, 150, 105, 0.1);
+  --danger: #dc2626;
+  --hl-bg: #fef08a;
+  --hl-border: #d97706;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.5;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand h1 { font-size: 16px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); display: inline-block; }
+.dot.ok { background: var(--live); box-shadow: 0 0 8px var(--live); }
+.badge {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+input, select, textarea, button {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 10px;
+}
+button { cursor: pointer; font-weight: 500; transition: filter 0.15s; }
+button:hover { filter: brightness(1.1); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.recording { background: var(--danger); border-color: var(--danger); color: #fff; }
+.layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 330px;
+}
+@media (max-width: 920px) {
+  .layout { grid-template-columns: 1fr; }
+  aside { border-left: none !important; border-top: 1px solid var(--border); }
+}
+.reader-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 18px;
+  gap: 12px;
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.toolbar input { flex: 1; min-width: 160px; }
+.live-stage {
+  background: var(--live-soft);
+  border: 1px solid var(--live);
+  border-radius: 10px;
+  padding: 12px 15px;
+  min-height: 68px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.live-stage-header {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--live);
+  font-weight: 700;
+  display: flex;
+  justify-content: space-between;
+}
+.live-item { font-size: calc(var(--font-scale) + 1px); line-height: 1.55; }
+.live-item .tail { color: var(--muted); font-style: italic; }
+.live-empty { color: var(--muted); font-size: 13px; }
+.timeline {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.utt {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border-left: 3px solid var(--accent);
+  font-size: var(--font-scale);
+  line-height: 1.6;
+}
+.utt.flagged {
+  background: var(--hl-bg);
+  border-left-color: var(--hl-border);
+}
+.utt-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 3px;
+  color: var(--muted);
+}
+.speaker-tag { font-weight: 700; color: var(--text); }
+.lang-pill {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+mark {
+  background: var(--hl-border);
+  color: #fff;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+aside {
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card h2 {
+  font-size: 13px;
+  font-weight: 700;
+  margin: 0;
+  color: var(--text);
+}
+.card label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+textarea { resize: vertical; min-height: 54px; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn-row button { flex: 1; }
+.small-note { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+code.endpoint {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--accent);
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="connDot" class="dot"></span>
+    <h1>TinyASR Meeting Reader</h1>
+    <span id="connStatus" class="badge">Đang kết nối…</span>
+    <span id="langsBadge" class="badge">Models: …</span>
+  </div>
+  <div class="controls">
+    <label style="font-size:12px;color:var(--muted)">Phòng:
+      <input id="roomInput" value="default" style="width:115px">
+    </label>
+    <button id="joinRoomBtn">Chuyển phòng</button>
+    <button id="fontDecBtn" title="Giảm cỡ chữ">A-</button>
+    <button id="fontIncBtn" title="Tăng cỡ chữ">A+</button>
+    <button id="themeBtn">Giao diện Sáng/Tối</button>
+  </div>
+</header>
+
+<div class="layout">
+  <section class="reader-col">
+    <div class="toolbar">
+      <input id="searchInput" placeholder="Tìm nhanh nội dung hoặc người nói…">
+      <input id="highlightInput" placeholder="Từ khóa cần tô sáng khi họp (vd: deadline, API, ngân sách, tên anh)…">
+      <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer">
+        <input type="checkbox" id="autoScrollChk" checked> Tự cuộn
+      </label>
+    </div>
+
+    <div class="live-stage">
+      <div class="live-stage-header">
+        <span>● Đang nói trực tiếp (Real-time &lt; 320ms)</span>
+        <span id="uttCounter">0 câu đã chốt</span>
+      </div>
+      <div id="livePartials"><span class="live-empty">Chờ tín hiệu giọng nói từ Agent Bot hoặc Mic/Tab…</span></div>
+    </div>
+
+    <div id="timeline" class="timeline">
+      <div class="live-empty" id="emptyHint">
+        Chưa có nội dung cuộc họp. Khi Agent Bot đẩy âm thanh vào <code>/ws/audio</code> (hoặc anh bấm nút bắt âm thanh Tab/Mic bên phải), văn bản theo từng người nói sẽ hiện ngay tại đây để anh đọc hiểu trực tiếp.
+      </div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>Thu trực tiếp từ Tab Họp / Mic</h2>
+      <div class="small-note">Dùng để đọc trực tiếp tab Google Meet / Zoom / Teams trên trình duyệt hoặc test nhanh microphone.</div>
+      <label>Tên người nói / Nguồn
+        <input id="capSpeaker" value="Cuộc họp (Tab/Mic)">
+      </label>
+      <label>Chế độ ngôn ngữ
+        <select id="capLang">
+          <option value="auto-turn">Song ngữ tự động đổi theo câu (auto-turn)</option>
+          <option value="auto">Tự động nhận diện (auto)</option>
+          <option value="vi">Tiếng Việt (vi)</option>
+          <option value="en">Tiếng Anh (en)</option>
+        </select>
+      </label>
+      <div class="btn-row">
+        <button id="micCaptureBtn" class="primary">● Bắt Mic</button>
+        <button id="tabCaptureBtn">● Bắt Âm Thanh Tab Họp</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Ngữ cảnh &amp; Từ khóa Họp (Biasing)</h2>
+      <div class="small-note">Bơm tên dự án, tên người họp, thuật ngữ kỹ thuật vào đồ thị BPE để nhận dạng chuẩn xác hơn.</div>
+      <label>Chủ đề cuộc họp
+        <input id="ctxTitle" placeholder="VD: Họp Sprint Architecture Q3">
+      </label>
+      <label>Nội dung / Agenda
+        <textarea id="ctxAgenda" placeholder="VD: Review hệ thống Kubernetes, Agent Bot, API Gateway"></textarea>
+      </label>
+      <label>Hotwords (cách nhau dấu phẩy)
+        <input id="ctxHotwords" placeholder="VD: TinyASR, LiveKit, WebRTC, Antigravity">
+      </label>
+      <button id="saveCtxBtn" class="primary">Cập nhật Context Biasing</button>
+    </div>
+
+    <div class="card">
+      <h2>Xuất Biên Bản &amp; Ngữ Cảnh Agent</h2>
+      <div class="btn-row">
+        <button id="copyLlmBtn">Copy cho LLM</button>
+        <button id="dlMdBtn">Tải .MD</button>
+        <button id="dlSrtBtn">Tải .SRT</button>
+      </div>
+      <div class="small-note">Endpoint lắp vào Agent Bot:</div>
+      <code class="endpoint" id="wsEndpointHint">ws://localhost:8787/ws/audio?room=default&amp;speaker=user1&amp;lang=auto-turn&amp;rate=48000&amp;format=s16le</code>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const SPEAKER_COLORS = ["#4c8dff", "#10b981", "#f59e0b", "#ec4899", "#a855f7", "#06b6d4", "#84cc16"];
+  const speakerColorMap = new Map();
+  function colorFor(id) {
+    if (!speakerColorMap.has(id)) {
+      speakerColorMap.set(id, SPEAKER_COLORS[speakerColorMap.size % SPEAKER_COLORS.length]);
+    }
+    return speakerColorMap.get(id);
+  }
+
+  let currentRoom = new URLSearchParams(location.search).get("room") || "default";
+  document.getElementById("roomInput").value = currentRoom;
+
+  let utterances = [];
+  let partials = new Map(); // speaker_id -> partial obj
+  let eventWs = null;
+  let fontPx = 17;
+
+  const connDot = document.getElementById("connDot");
+  const connStatus = document.getElementById("connStatus");
+  const langsBadge = document.getElementById("langsBadge");
+  const livePartialsEl = document.getElementById("livePartials");
+  const timelineEl = document.getElementById("timeline");
+  const uttCounterEl = document.getElementById("uttCounter");
+  const searchInput = document.getElementById("searchInput");
+  const highlightInput = document.getElementById("highlightInput");
+  const autoScrollChk = document.getElementById("autoScrollChk");
+
+  function updateEndpointHint() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const host = location.host || "localhost:8787";
+    document.getElementById("wsEndpointHint").textContent =
+      `${proto}//${host}/ws/audio?room=${encodeURIComponent(currentRoom)}&speaker=speaker1&lang=auto-turn&rate=48000&format=s16le`;
+  }
+
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function getKeywords() {
+    return highlightInput.value
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  function highlightText(rawText, keywords) {
+    let html = escapeHtml(rawText);
+    let matched = false;
+    for (const kw of keywords) {
+      const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(${escapedKw})`, "gi");
+      if (re.test(html)) {
+        matched = true;
+        html = html.replace(re, "<mark>$1</mark>");
+      }
+    }
+    return { html, matched };
+  }
+
+  function renderPartials() {
+    const items = Array.from(partials.values()).filter(p => (p.full_text || "").trim().length > 0);
+    if (items.length === 0) {
+      livePartialsEl.innerHTML = '<span class="live-empty">Đang lắng nghe…</span>';
+      return;
+    }
+    livePartialsEl.innerHTML = items.map(p => {
+      const c = colorFor(p.speaker_id);
+      const openHtml = escapeHtml(p.open_text || "");
+      const tailHtml = escapeHtml(p.tail_text || "");
+      const sep = (openHtml && tailHtml) ? " " : "";
+      return `<div class="live-item">
+        <strong style="color:${c}">${escapeHtml(p.speaker_name)}</strong>
+        <span class="lang-pill">${escapeHtml(p.lang || "auto")}</span>:
+        <span>${openHtml}</span>${sep}<span class="tail">${tailHtml}</span>
+      </div>`;
+    }).join("");
+  }
+
+  function renderTimeline() {
+    uttCounterEl.textContent = `${utterances.length} câu đã chốt`;
+    const q = searchInput.value.trim().toLowerCase();
+    const keywords = getKeywords();
+
+    const filtered = utterances.filter(u => {
+      if (!q) return true;
+      return (u.text || "").toLowerCase().includes(q) ||
+             (u.speaker_name || "").toLowerCase().includes(q);
+    });
+
+    if (filtered.length === 0) {
+      timelineEl.innerHTML = `<div class="live-empty">${
+        utterances.length === 0
+          ? "Chưa có câu thoại nào được chốt. Hãy bắt đầu nói hoặc kết nối Agent Bot."
+          : "Không tìm thấy câu thoại khớp bộ lọc."
+      }</div>`;
+      return;
+    }
+
+    timelineEl.innerHTML = filtered.map(u => {
+      const c = colorFor(u.speaker_id);
+      const { html, matched } = highlightText(u.text, keywords);
+      return `<div class="utt${matched ? " flagged" : ""}" style="border-left-color:${matched ? "var(--hl-border)" : c}">
+        <div class="utt-meta">
+          <span>[${escapeHtml(u.timestamp || "00:00")}]</span>
+          <span class="speaker-tag" style="color:${c}">${escapeHtml(u.speaker_name)}</span>
+          <span class="lang-pill">${escapeHtml(u.lang)}</span>
+        </div>
+        <div>${html}</div>
+      </div>`;
+    }).join("");
+
+    if (autoScrollChk.checked) {
+      timelineEl.scrollTop = timelineEl.scrollHeight;
+    }
+  }
+
+  function applySnapshot(snap) {
+    utterances = snap.utterances || [];
+    partials.clear();
+    for (const p of (snap.active_partials || [])) {
+      partials.set(p.speaker_id, p);
+    }
+    if (Array.isArray(snap.supported_langs) && snap.supported_langs.length > 0) {
+      langsBadge.textContent = "Ngôn ngữ: " + snap.supported_langs.join(", ");
+    }
+    if (snap.title) document.getElementById("ctxTitle").value = snap.title;
+    if (snap.agenda) document.getElementById("ctxAgenda").value = snap.agenda;
+    if (Array.isArray(snap.hotwords) && snap.hotwords.length > 0) {
+      document.getElementById("ctxHotwords").value = snap.hotwords.join(", ");
+    }
+    renderPartials();
+    renderTimeline();
+  }
+
+  function handleMeetingEvent(ev) {
+    if (!ev || !ev.type) return;
+    if (ev.type === "snapshot") {
+      applySnapshot(ev.data);
+    } else if (ev.type === "partial") {
+      if ((ev.full_text || "").trim()) {
+        partials.set(ev.speaker_id, ev);
+      } else {
+        partials.delete(ev.speaker_id);
+      }
+      renderPartials();
+    } else if (ev.type === "commit" && ev.utterance) {
+      partials.delete(ev.utterance.speaker_id);
+      if (!utterances.some(x => x.seq === ev.utterance.seq)) {
+        utterances.push(ev.utterance);
+      }
+      renderPartials();
+      renderTimeline();
+    } else if (ev.type === "lang_detected") {
+      const p = partials.get(ev.speaker_id);
+      if (p) {
+        p.lang = ev.lang;
+        renderPartials();
+      }
+    }
+  }
+
+  function connectEvents() {
+    if (eventWs) {
+      try { eventWs.close(); } catch (_) {}
+    }
+    updateEndpointHint();
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${location.host}/ws/events?room=${encodeURIComponent(currentRoom)}`;
+    connStatus.textContent = `Đang nối phòng "${currentRoom}"…`;
+    connDot.classList.remove("ok");
+
+    const ws = new WebSocket(url);
+    eventWs = ws;
+    ws.onopen = () => {
+      connDot.classList.add("ok");
+      connStatus.textContent = `Trực tuyến • ${currentRoom}`;
+    };
+    ws.onmessage = (msg) => {
+      try {
+        handleMeetingEvent(JSON.parse(msg.data));
+      } catch (e) {
+        console.warn("Bad event JSON", e);
+      }
+    };
+    ws.onclose = () => {
+      connDot.classList.remove("ok");
+      connStatus.textContent = "Mất kết nối — đang thử lại…";
+      setTimeout(() => {
+        if (eventWs === ws) connectEvents();
+      }, 1500);
+    };
+  }
+
+  // Controls
+  document.getElementById("joinRoomBtn").onclick = () => {
+    const next = document.getElementById("roomInput").value.trim() || "default";
+    currentRoom = next;
+    history.replaceState(null, "", `?room=${encodeURIComponent(currentRoom)}`);
+    utterances = [];
+    partials.clear();
+    renderPartials();
+    renderTimeline();
+    connectEvents();
+  };
+
+  document.getElementById("fontIncBtn").onclick = () => {
+    fontPx = Math.min(28, fontPx + 2);
+    document.documentElement.style.setProperty("--font-scale", fontPx + "px");
+  };
+  document.getElementById("fontDecBtn").onclick = () => {
+    fontPx = Math.max(13, fontPx - 2);
+    document.documentElement.style.setProperty("--font-scale", fontPx + "px");
+  };
+  document.getElementById("themeBtn").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  };
+
+  searchInput.oninput = renderTimeline;
+  highlightInput.oninput = renderTimeline;
+
+  document.getElementById("saveCtxBtn").onclick = async () => {
+    const btn = document.getElementById("saveCtxBtn");
+    const payload = {
+      title: document.getElementById("ctxTitle").value.trim(),
+      agenda: document.getElementById("ctxAgenda").value.trim(),
+      hotwords: document.getElementById("ctxHotwords").value
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean)
+    };
+    btn.disabled = true;
+    try {
+      await fetch(`/api/context?room=${encodeURIComponent(currentRoom)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      btn.textContent = "✓ Đã cập nhật Biasing!";
+      setTimeout(() => { btn.textContent = "Cập nhật Context Biasing"; }, 1600);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  document.getElementById("copyLlmBtn").onclick = async () => {
+    const res = await fetch(`/api/transcript?room=${encodeURIComponent(currentRoom)}&format=llm&limit=60`);
+    const txt = await res.text();
+    await navigator.clipboard.writeText(txt);
+    const btn = document.getElementById("copyLlmBtn");
+    btn.textContent = "✓ Đã Copy!";
+    setTimeout(() => { btn.textContent = "Copy cho LLM"; }, 1400);
+  };
+
+  document.getElementById("dlMdBtn").onclick = () => {
+    window.open(`/api/transcript?room=${encodeURIComponent(currentRoom)}&format=markdown`, "_blank");
+  };
+  document.getElementById("dlSrtBtn").onclick = () => {
+    window.open(`/api/transcript?room=${encodeURIComponent(currentRoom)}&format=srt`, "_blank");
+  };
+
+  // Direct Browser Mic / Meeting Tab Audio Capture -> /ws/audio
+  let activeCapture = null;
+
+  async function stopCapture() {
+    if (!activeCapture) return;
+    const cap = activeCapture;
+    activeCapture = null;
+    try {
+      if (cap.ws && cap.ws.readyState === WebSocket.OPEN) {
+        cap.ws.send(JSON.stringify({ type: "flush" }));
+        setTimeout(() => cap.ws.close(), 250);
+      }
+    } catch (_) {}
+    try { cap.proc.disconnect(); } catch (_) {}
+    try { cap.src.disconnect(); } catch (_) {}
+    try { await cap.audioCtx.close(); } catch (_) {}
+    for (const t of cap.stream.getTracks()) t.stop();
+    document.getElementById("micCaptureBtn").classList.remove("recording");
+    document.getElementById("micCaptureBtn").textContent = "● Bắt Mic";
+    document.getElementById("tabCaptureBtn").classList.remove("recording");
+    document.getElementById("tabCaptureBtn").textContent = "● Bắt Âm Thanh Tab Họp";
+  }
+
+  async function startCapture(mode) {
+    if (activeCapture) {
+      await stopCapture();
+      return;
+    }
+    let stream;
+    if (mode === "tab") {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      if (stream.getAudioTracks().length === 0) {
+        for (const t of stream.getTracks()) t.stop();
+        alert("Anh nhớ tích chọn 'Share tab audio / Chia sẻ âm thanh tab' khi chọn cửa sổ họp nhé!");
+        return;
+      }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+    }
+
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const rate = Math.round(audioCtx.sampleRate);
+    const speakerName = document.getElementById("capSpeaker").value.trim() || (mode === "tab" ? "Tab Họp" : "Mic");
+    const speakerId = mode === "tab" ? "browser-tab" : "browser-mic";
+    const lang = document.getElementById("capLang").value;
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${location.host}/ws/audio?room=${encodeURIComponent(currentRoom)}&speaker=${encodeURIComponent(speakerId)}&name=${encodeURIComponent(speakerName)}&lang=${encodeURIComponent(lang)}&rate=${rate}&channels=1&format=s16le`;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+
+    const audioOnly = new MediaStream(stream.getAudioTracks());
+    const src = audioCtx.createMediaStreamSource(audioOnly);
+    const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (e) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const ch0 = e.inputBuffer.getChannelData(0);
+      const pcm16 = new Int16Array(ch0.length);
+      for (let i = 0; i < ch0.length; i++) {
+        const s = Math.max(-1, Math.min(1, ch0[i]));
+        pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      ws.send(pcm16.buffer);
+    };
+    src.connect(proc);
+    proc.connect(audioCtx.destination);
+
+    stream.getAudioTracks()[0].onended = () => stopCapture();
+    activeCapture = { mode, stream, audioCtx, src, proc, ws };
+
+    const btn = document.getElementById(mode === "tab" ? "tabCaptureBtn" : "micCaptureBtn");
+    btn.classList.add("recording");
+    btn.textContent = "■ Dừng Thu";
+  }
+
+  document.getElementById("micCaptureBtn").onclick = () => startCapture("mic").catch(e => alert("Không mở được Mic: " + e.message));
+  document.getElementById("tabCaptureBtn").onclick = () => startCapture("tab").catch(e => console.warn(e));
+
+  connectEvents();
+})();
+</script>
+</body>
+</html>
