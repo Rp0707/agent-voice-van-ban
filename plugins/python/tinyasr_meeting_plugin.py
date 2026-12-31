@@ -243,7 +243,10 @@ class SpeakerTrackClient:
 
 
 class TinyASRMeetingPlugin:
-    """High-level Meeting ASR Plugin to attach directly to an AI Agent Bot."""
+    """High-level Meeting ASR Plugin (BẢN BETA MỚI v0.2.0-beta.1) to attach directly to an AI Agent Bot."""
+
+    BETA_VERSION = "0.2.0-beta.1"
+    GITHUB_REPO = "https://github.com/Rp0707/agent-voice-van-ban"
 
     def __init__(self, server_url: str = "http://127.0.0.1:8787", room: str = "default") -> None:
         self.http_base = server_url.rstrip("/")
@@ -251,6 +254,10 @@ class TinyASRMeetingPlugin:
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         self.ws_base = f"{ws_scheme}://{parsed.netloc}"
         self.room = room
+        print(
+            f"[Agent Voice Văn Bản — BẢN BETA MỚI v{self.BETA_VERSION}] "
+            f"⭐ Ủng hộ 1 Sao trên GitHub để kích hoạt: {self.GITHUB_REPO}"
+        )
 
         self._partial_handlers: List[Callable[[Dict[str, Any]], None]] = []
         self._commit_handlers: List[Callable[[Dict[str, Any]], None]] = []

@@ -21,6 +21,135 @@ use tinyasr::meeting::{
 };
 
 const READER_HTML: &str = include_str!("../../web/meeting_reader.html");
+const BETA_VERSION: &str = "0.2.0-beta.1";
+const BETA_LABEL: &str = "BẢN BETA MỚI (New Beta)";
+const GITHUB_REPO_SLUG: &str = "Rp0707/agent-voice-van-ban";
+const GITHUB_REPO_URL: &str = "https://github.com/Rp0707/agent-voice-van-ban";
+const STAR_CACHE_FILE: &str = ".tinyasr_beta_star";
+
+fn is_valid_github_username(u: &str) -> bool {
+    let u = u.trim();
+    !u.is_empty()
+        && u.len() <= 39
+        && !u.starts_with('-')
+        && !u.ends_with('-')
+        && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Checks via public GitHub API (`curl`, falling back to `gh api` if available) whether `username`
+/// has starred `Rp0707/agent-voice-van-ban` (or is the authenticated repo owner `Rp0707`).
+fn verify_github_star(username: &str) -> Result<bool, String> {
+    let user = username.trim().trim_start_matches('@');
+    if !is_valid_github_username(user) {
+        return Err("GitHub username không hợp lệ (chỉ gồm chữ, số và dấu gạch ngang).".into());
+    }
+
+    // Check if running on the repo owner's own authenticated gh CLI environment
+    if user.eq_ignore_ascii_case("Rp0707") {
+        if let Ok(out) = std::process::Command::new("gh")
+            .args(["api", "user", "--jq", ".login"])
+            .output()
+        {
+            if out.status.success() {
+                let login = String::from_utf8_lossy(&out.stdout);
+                if login.trim().eq_ignore_ascii_case("Rp0707") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    let target_lower = GITHUB_REPO_SLUG.to_ascii_lowercase();
+    let user_lower = user.to_ascii_lowercase();
+
+    // 1. Try public unauthenticated curl to api.github.com
+    let starred_url = format!("https://api.github.com/users/{user}/starred?per_page=100");
+    if let Ok(out) = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: agent-voice-van-ban-beta",
+            &starred_url,
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let body = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if body.contains(&format!("\"full_name\":\"{target_lower}\""))
+                || body.contains(&format!("\"full_name\": \"{target_lower}\""))
+            {
+                return Ok(true);
+            }
+            // Also check repo stargazers list in case user starred many repos afterwards
+            let stargazers_url =
+                format!("https://api.github.com/repos/{GITHUB_REPO_SLUG}/stargazers?per_page=100");
+            if let Ok(sg) = std::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "8",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    "User-Agent: agent-voice-van-ban-beta",
+                    &stargazers_url,
+                ])
+                .output()
+            {
+                if sg.status.success() {
+                    let sg_body = String::from_utf8_lossy(&sg.stdout).to_ascii_lowercase();
+                    if sg_body.contains(&format!("\"login\":\"{user_lower}\""))
+                        || sg_body.contains(&format!("\"login\": \"{user_lower}\""))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        }
+    }
+
+    // 2. Fallback to `gh api` when running behind a GitHub CLI proxy
+    if let Ok(out) = std::process::Command::new("gh")
+        .args([
+            "api",
+            &format!("users/{user}/starred?per_page=100"),
+            "--jq",
+            ".[].full_name",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let list = String::from_utf8_lossy(&out.stdout);
+            if list.lines().any(|l| l.trim().eq_ignore_ascii_case(GITHUB_REPO_SLUG)) {
+                return Ok(true);
+            }
+            if let Ok(sg) = std::process::Command::new("gh")
+                .args([
+                    "api",
+                    &format!("repos/{GITHUB_REPO_SLUG}/stargazers?per_page=100"),
+                    "--jq",
+                    ".[].login",
+                ])
+                .output()
+            {
+                if sg.status.success() {
+                    let logins = String::from_utf8_lossy(&sg.stdout);
+                    if logins.lines().any(|l| l.trim().eq_ignore_ascii_case(user)) {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(false);
+        }
+    }
+
+    Err("Không kết nối được tới GitHub API để kiểm tra Star. Vui lòng kiểm tra mạng Internet.".into())
+}
 
 fn now_wall_ms() -> u64 {
     SystemTime::now()
@@ -659,7 +788,13 @@ fn handle_client(
             );
         }
         ("GET", "/api/health") => {
-            let mut o = String::from("{\"status\":\"ok\",\"tinyasr_version\":");
+            let mut o = String::from("{\"status\":\"ok\",\"beta\":true,\"version\":");
+            json_escape(BETA_VERSION, &mut o);
+            o.push_str(",\"edition\":");
+            json_escape(BETA_LABEL, &mut o);
+            o.push_str(",\"github_repo\":");
+            json_escape(GITHUB_REPO_URL, &mut o);
+            o.push_str(",\"tinyasr_version\":");
             o.push_str(&tinyasr::version().to_string());
             o.push_str(",\"has_lid\":");
             o.push_str(if meta.has_lid { "true" } else { "false" });
@@ -671,6 +806,33 @@ fn handle_client(
                 json_escape(l, &mut o);
             }
             o.push_str("]}");
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", o.as_bytes());
+        }
+        ("GET", "/api/verify-star") => {
+            let user = query.get("user").map_or("", |s| s.as_str()).trim().trim_start_matches('@');
+            let mut o = String::from("{\"repo\":");
+            json_escape(GITHUB_REPO_SLUG, &mut o);
+            o.push_str(",\"user\":");
+            json_escape(user, &mut o);
+            match verify_github_star(user) {
+                Ok(true) => {
+                    let _ = std::fs::write(STAR_CACHE_FILE, format!("{user}\n"));
+                    o.push_str(",\"starred\":true}");
+                }
+                Ok(false) => {
+                    o.push_str(",\"starred\":false,\"message\":");
+                    json_escape(
+                        &format!("Chưa tìm thấy ⭐ Star từ @{user} trên {GITHUB_REPO_URL}. Hãy bấm Star trên GitHub rồi thử lại nhé!"),
+                        &mut o,
+                    );
+                    o.push('}');
+                }
+                Err(e) => {
+                    o.push_str(",\"starred\":false,\"error\":");
+                    json_escape(&e, &mut o);
+                    o.push('}');
+                }
+            }
             let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", o.as_bytes());
         }
         ("GET", "/api/rooms") => {
@@ -1024,6 +1186,7 @@ struct CliConfig {
     models: Vec<String>,
     threads: usize,
     default_lang: Option<String>,
+    starred_user: Option<String>,
 }
 
 fn parse_cli() -> CliConfig {
@@ -1033,6 +1196,9 @@ fn parse_cli() -> CliConfig {
     let mut models: Vec<String> = Vec::new();
     let mut threads = 4usize;
     let mut default_lang: Option<String> = None;
+    let mut starred_user: Option<String> = std::env::var("GITHUB_STAR_USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -1066,11 +1232,22 @@ fn parse_cli() -> CliConfig {
                 default_lang = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--starred-user" | "--github-user" if i + 1 < args.len() => {
+                starred_user = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--version" | "-V" => {
+                println!("agent-voice-van-ban (tinyasr-meeting) {BETA_VERSION} — {BETA_LABEL}");
+                println!("GitHub: {GITHUB_REPO_URL}");
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
-                    "tinyasr-meeting — Real-time Meeting ASR Plugin Server & Live Reader UI\n\n\
-                     Usage:\n  tinyasr-meeting [OPTIONS]\n\n\
+                    "agent-voice-van-ban (tinyasr-meeting) {BETA_VERSION} — {BETA_LABEL}\n\
+                     ⭐ GitHub: {GITHUB_REPO_URL}\n\n\
+                     Usage:\n  tinyasr-meeting --starred-user <YOUR_GITHUB_USERNAME> [OPTIONS]\n\n\
                      Options:\n\
+                     \x20 --starred-user <USER>  GitHub username that gave ⭐ 1 Star to {GITHUB_REPO_SLUG} (cached after 1st run)\n\
                      \x20 --host <ADDR>          Bind address (default: 127.0.0.1)\n\
                      \x20 --port, -p <PORT>      HTTP/WebSocket port (default: 8787)\n\
                      \x20 --models-dir <DIR>     Directory containing .tzf(.gz) & silero_vad.onnx(.gz) (default: models)\n\
@@ -1110,11 +1287,75 @@ fn parse_cli() -> CliConfig {
         models,
         threads,
         default_lang,
+        starred_user,
+    }
+}
+
+fn enforce_cli_star_gate(cli_user: Option<&str>) {
+    eprintln!("╔══════════════════════════════════════════════════════════════════════════╗");
+    eprintln!("║  🚀 AGENT VOICE VĂN BẢN — BẢN BETA MỚI (v{BETA_VERSION})                  ║");
+    eprintln!("║  ⭐ GitHub: {GITHUB_REPO_URL}               ║");
+    eprintln!("╚══════════════════════════════════════════════════════════════════════════╝");
+
+    // 1. Check already-verified cached star file (.tinyasr_beta_star) if no explicit override passed
+    if cli_user.is_none() {
+        if let Ok(saved) = std::fs::read_to_string(STAR_CACHE_FILE) {
+            let saved_user = saved.trim().trim_start_matches('@');
+            if is_valid_github_username(saved_user) {
+                eprintln!("[⭐ Beta Unlocked] Đã xác thực GitHub Star từ tài khoản @{saved_user}!");
+                return;
+            }
+        }
+    }
+
+    // 2. Determine candidate GitHub username from CLI/env or interactive terminal prompt
+    let candidate = match cli_user {
+        Some(u) if !u.trim().is_empty() => u.trim().trim_start_matches('@').to_string(),
+        _ => {
+            use std::io::IsTerminal;
+            eprintln!("\n🌟 [YÊU CẦU KÍCH HOẠT BẢN BETA MỚI]");
+            eprintln!("Để tải về chạy Server hoặc dùng bản Web Beta này, bạn vui lòng tặng 1 Sao (⭐ Star) ủng hộ tác giả tại:");
+            eprintln!("   👉 {GITHUB_REPO_URL}\n");
+            if !std::io::stdin().is_terminal() {
+                eprintln!("❌ Sau khi bấm ⭐ Star trên GitHub, hãy chạy lại kèm username của bạn:");
+                eprintln!("   ./target/release/tinyasr-meeting --starred-user <GITHUB_USERNAME_CUA_BAN>");
+                eprintln!("   (hoặc đặt biến môi trường GITHUB_STAR_USER=<GITHUB_USERNAME_CUA_BAN>)");
+                std::process::exit(1);
+            }
+            eprint!("👉 Nhập GitHub Username bạn đã dùng để bấm ⭐ Star: ");
+            let _ = std::io::stderr().flush();
+            let mut input = String::new();
+            if std::io::stdin().read_line(&mut input).is_err() || input.trim().is_empty() {
+                eprintln!("\n❌ Bạn chưa nhập GitHub Username. Vui lòng Star repo tại {GITHUB_REPO_URL} rồi chạy lại!");
+                std::process::exit(1);
+            }
+            input.trim().trim_start_matches('@').to_string()
+        }
+    };
+
+    eprintln!("[tinyasr-meeting] Đang kiểm tra ⭐ Star của @{candidate} trên {GITHUB_REPO_SLUG}...");
+    match verify_github_star(&candidate) {
+        Ok(true) => {
+            let _ = std::fs::write(STAR_CACHE_FILE, format!("{candidate}\n"));
+            eprintln!("✅ Cảm ơn @{candidate} đã tặng 1 Sao! Đã mở khóa BẢN BETA MỚI v{BETA_VERSION}.\n");
+        }
+        Ok(false) => {
+            eprintln!("\n❌ Chưa tìm thấy ⭐ Star từ tài khoản @{candidate} trên repo:");
+            eprintln!("   👉 {GITHUB_REPO_URL}");
+            eprintln!("Vui lòng mở link trên, bấm nút [⭐ Star] ở góc phải phía trên, sau đó chạy lại lệnh nhé!");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("\n❌ Không thể xác thực GitHub Star cho @{candidate}: {err}");
+            eprintln!("Hãy đảm bảo bạn đã bấm ⭐ Star tại {GITHUB_REPO_URL} và máy có kết nối mạng trong lần kích hoạt đầu tiên.");
+            std::process::exit(1);
+        }
     }
 }
 
 fn main() {
     let cfg = parse_cli();
+    enforce_cli_star_gate(cfg.starred_user.as_deref());
     if cfg.models.is_empty() {
         eprintln!(
             "Error: no .tzf / .tzf.gz models found in {}",

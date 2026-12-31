@@ -1,4 +1,6 @@
-# TinyASR Real-Time Meeting Plugin (`tinyasr-meeting`)
+# Agent Voice Văn Bản — TinyASR Real-Time Meeting Plugin (`v0.2.0-beta.1` • BẢN BETA MỚI)
+
+> **⭐ Yêu cầu Kích hoạt Bản Beta Mới**: Tặng **1 Sao (Star)** tại [https://github.com/Rp0707/agent-voice-van-ban](https://github.com/Rp0707/agent-voice-van-ban) để mở khóa Web UI và CLI/Server (`--starred-user <github_username>`).
 
 Custom real-time multi-speaker meeting transcription plugin & live reader dashboard built directly on top of `tinyasr`.
 
@@ -7,24 +9,24 @@ Custom real-time multi-speaker meeting transcription plugin & live reader dashbo
 - **Zero External Dependencies**: Pure safe Rust (`src/meeting/`) + standalone server (`src/bin/tinyasr_meeting.rs`), loading compressed `.tzf.gz`, `silero_vad.onnx.gz`, `tinylid.bin.gz`, and `tinypar.tpar.gz` directly from `models/`.
 - **WebRTC / Meeting Audio Ready**: Accepts `48 kHz`, `44.1 kHz`, `32 kHz`, `24 kHz`, `16 kHz`, or `8 kHz` PCM (`s16le` or `f32le`, mono or stereo) and downmixes + anti-alias resamples to `16 kHz` mono `f32` across arbitrary packet boundaries.
 - **Multi-Speaker Room Multiplexing**: Each participant (`speaker_id`) runs an independent 2-pass streaming `Session` sharing the same ~120 MiB RAM `ModelPool`, with global meeting timestamps (`[MM:SS]`).
-- **Zero-Drop Bilingual Auto-LID (`vi` + `en` + 75 languages)**:
+- **Zero-Drop Multilingual Auto-LID (All 75+ languages)**:
   - `lang=auto`: Detects a participant's language via `tinylid` + Silero VAD on initial speech and replays buffered audio so zero initial words are lost.
-  - `lang=auto-turn`: Re-detects language on each new utterance turn for bilingual meetings (e.g. switching between Vietnamese and English sentences).
+  - `lang=auto-turn`: Re-detects language on each new utterance turn for multilingual meetings.
 - **Dynamic Context & Jargon Biasing**: Push meeting title, agenda, participant names, and domain hotwords (`POST /api/context`) to bias RNN-T / TDT beam search live.
 - **Live Meeting Reader UI (`GET /`)**: Read real-time `<320ms` partial captions + finalized speaker-attributed utterances, highlight keywords/names, capture browser tab/mic audio directly, and export `.md`, `.srt`, or `<meeting_live_context>` for LLMs.
 
 ---
 
-## 1. Build & Run Server
+## 1. Build & Run Server (Bản Beta Mới)
 
 ```bash
 cargo build --release --bin tinyasr-meeting
 
 ./target/release/tinyasr-meeting \
+  --starred-user <YOUR_GITHUB_USERNAME> \
   --host 0.0.0.0 \
   --port 8787 \
   --models-dir models \
-  --models vi.tzf.gz,en-es-it-pt.tzf.gz \
   --threads 4
 ```
 

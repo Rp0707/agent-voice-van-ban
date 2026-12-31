@@ -218,24 +218,112 @@ code.endpoint {
   word-break: break-all;
   color: var(--accent);
 }
+.beta-pill {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  color: #fff;
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.35);
+}
+a.star-link {
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid #f59e0b;
+  color: #fbbf24;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+[data-theme="light"] a.star-link { color: #b45309; }
+.star-gate-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(8, 10, 15, 0.86);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.star-gate-backdrop[hidden] { display: none !important; }
+.star-gate-box {
+  max-width: 470px;
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid #f59e0b;
+  border-radius: 14px;
+  padding: 24px 22px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.star-gate-box h2 { margin: 0; font-size: 19px; line-height: 1.35; }
+.star-step-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-decoration: none;
+  font-weight: 700;
+  font-size: 14px;
+  padding: 11px 14px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #f59e0b, #d97706);
+  color: #fff;
+}
+.star-msg { font-size: 12.5px; min-height: 18px; color: #f87171; }
+.star-msg.ok { color: var(--live); }
 </style>
 </head>
 <body>
+<div id="starGateModal" class="star-gate-backdrop" hidden>
+  <div class="star-gate-box">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span class="beta-pill">🚧 BẢN BETA MỚI • v0.2.0-beta.1</span>
+      <span style="font-size:12px;color:var(--muted)">by @Rp0707</span>
+    </div>
+    <h2>Tặng 1 Sao (⭐ Star) trên GitHub để mở khóa Bản Beta Mới</h2>
+    <div class="small-note" style="font-size:13px">
+      Cảm ơn bạn đã tải &amp; sử dụng <strong>Agent Voice Văn Bản (Bản Beta Mới)</strong>! Để mở khóa giao diện Web Reader &amp; Real-time ASR, hãy thả <strong>1 Sao</strong> ủng hộ repo trên GitHub rồi nhập username của bạn:
+    </div>
+    <a class="star-step-btn" href="https://github.com/Rp0707/agent-voice-van-ban" target="_blank" rel="noopener">
+      ⭐ Bước 1: Mở GitHub Rp0707/agent-voice-van-ban &amp; Bấm Star
+    </a>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input id="starUserInp" placeholder="Nhập GitHub Username vừa bấm Star (vd: nguyenvana)" style="flex:1;min-width:190px;padding:9px 11px">
+      <button id="verifyStarBtn" class="primary" style="padding:9px 14px;font-weight:700">🔓 Bước 2: Mở khóa</button>
+    </div>
+    <div id="starGateMsg" class="star-msg"></div>
+  </div>
+</div>
+
 <header>
   <div class="brand">
     <span id="connDot" class="dot"></span>
-    <h1>TinyASR Meeting Reader</h1>
+    <h1>Agent Voice Văn Bản</h1>
+    <span class="beta-pill">BẢN BETA MỚI v0.2.0-beta</span>
     <span id="connStatus" class="badge">Đang kết nối…</span>
     <span id="langsBadge" class="badge">Models: …</span>
   </div>
   <div class="controls">
+    <a id="starHeaderBadge" class="star-link" href="https://github.com/Rp0707/agent-voice-van-ban" target="_blank" rel="noopener">⭐ Star GitHub</a>
     <label style="font-size:12px;color:var(--muted)">Phòng:
-      <input id="roomInput" value="default" style="width:115px">
+      <input id="roomInput" value="default" style="width:110px">
     </label>
     <button id="joinRoomBtn">Chuyển phòng</button>
     <button id="fontDecBtn" title="Giảm cỡ chữ">A-</button>
     <button id="fontIncBtn" title="Tăng cỡ chữ">A+</button>
-    <button id="themeBtn">Giao diện Sáng/Tối</button>
+    <button id="themeBtn">Sáng/Tối</button>
   </div>
 </header>
 
@@ -672,7 +760,98 @@ code.endpoint {
   document.getElementById("micCaptureBtn").onclick = () => startCapture("mic").catch(e => alert("Không mở được Mic: " + e.message));
   document.getElementById("tabCaptureBtn").onclick = () => startCapture("tab").catch(e => console.warn(e));
 
-  connectEvents();
+  // --- GitHub 1-Star Gate for New Beta ---
+  const STAR_STORAGE_KEY = "rp0707_agent_voice_beta_star_v1";
+  const REPO_SLUG = "rp0707/agent-voice-van-ban";
+  const starModal = document.getElementById("starGateModal");
+  const starInp = document.getElementById("starUserInp");
+  const starBtn = document.getElementById("verifyStarBtn");
+  const starMsg = document.getElementById("starGateMsg");
+  const starHeaderBadge = document.getElementById("starHeaderBadge");
+
+  async function checkStarOnGitHub(rawUser) {
+    const user = rawUser.trim().replace(/^@+/, "");
+    if (!/^[a-zA-Z0-9-]{1,39}$/.test(user)) {
+      return { ok: false, msg: "GitHub Username không hợp lệ. Vui lòng kiểm tra lại!" };
+    }
+    // 1. Try local server /api/verify-star first (works behind proxies & caches CLI unlock too!)
+    try {
+      const r = await fetch(`/api/verify-star?user=${encodeURIComponent(user)}`);
+      if (r.ok) {
+        const d = await r.json();
+        if (d.starred === true) return { ok: true, user };
+        if (d.starred === false && !d.error) {
+          return { ok: false, msg: d.message || `Chưa tìm thấy ⭐ Star từ @${user}. Hãy bấm Star trên GitHub trước nhé!` };
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback to direct public GitHub REST API from browser
+    try {
+      const r1 = await fetch(`https://api.github.com/users/${encodeURIComponent(user)}/starred?per_page=100`);
+      if (r1.status === 404) {
+        return { ok: false, msg: `Không tìm thấy tài khoản GitHub @${user}!` };
+      }
+      if (r1.ok) {
+        const list = await r1.json();
+        if (Array.isArray(list) && list.some(item => String(item.full_name || "").toLowerCase() === REPO_SLUG)) {
+          return { ok: true, user };
+        }
+      }
+      const r2 = await fetch(`https://api.github.com/repos/Rp0707/agent-voice-van-ban/stargazers?per_page=100`);
+      if (r2.ok) {
+        const sg = await r2.json();
+        if (Array.isArray(sg) && sg.some(u => String(u.login || "").toLowerCase() === user.toLowerCase())) {
+          return { ok: true, user };
+        }
+      }
+      return { ok: false, msg: `Tài khoản @${user} chưa thả ⭐ Star trên Rp0707/agent-voice-van-ban! Hãy bấm Bước 1 để Star rồi thử lại nhé.` };
+    } catch (e) {
+      return { ok: false, msg: "Không thể kết nối GitHub API để kiểm tra Star: " + e.message };
+    }
+  }
+
+  function unlockBetaFor(user) {
+    try { localStorage.setItem(STAR_STORAGE_KEY, user); } catch (_) {}
+    starModal.hidden = true;
+    starHeaderBadge.textContent = `⭐ Beta (@${user})`;
+    connectEvents();
+  }
+
+  let savedStarUser = "";
+  try { savedStarUser = localStorage.getItem(STAR_STORAGE_KEY) || ""; } catch (_) {}
+  if (savedStarUser) {
+    unlockBetaFor(savedStarUser);
+  } else {
+    starModal.hidden = false;
+  }
+
+  async function submitStarVerify() {
+    const val = starInp.value.trim();
+    if (!val) {
+      starMsg.className = "star-msg";
+      starMsg.textContent = "Vui lòng nhập GitHub Username bạn đã dùng để bấm ⭐ Star!";
+      return;
+    }
+    starBtn.disabled = true;
+    starMsg.className = "star-msg ok";
+    starMsg.textContent = "Đang kiểm tra ⭐ Star trên GitHub…";
+    const res = await checkStarOnGitHub(val);
+    starBtn.disabled = false;
+    if (res.ok) {
+      starMsg.className = "star-msg ok";
+      starMsg.textContent = `✓ Đã xác thực @${res.user}! Đang mở khóa Bản Beta…`;
+      setTimeout(() => unlockBetaFor(res.user), 350);
+    } else {
+      starMsg.className = "star-msg";
+      starMsg.textContent = res.msg;
+    }
+  }
+
+  starBtn.onclick = submitStarVerify;
+  starInp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitStarVerify();
+  });
 })();
 </script>
 </body>

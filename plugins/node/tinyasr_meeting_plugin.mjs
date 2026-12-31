@@ -72,6 +72,9 @@ export class SpeakerTrackStream {
 }
 
 export class TinyASRMeetingPlugin extends EventEmitter {
+  static BETA_VERSION = "0.2.0-beta.1";
+  static GITHUB_REPO = "https://github.com/Rp0707/agent-voice-van-ban";
+
   constructor(serverUrl = "http://127.0.0.1:8787", room = "default") {
     super();
     this.httpBase = serverUrl.replace(/\/+$/, "");
@@ -80,6 +83,9 @@ export class TinyASRMeetingPlugin extends EventEmitter {
     this.wsBase = `${wsProto}//${u.host}`;
     this.room = room;
     this.eventWs = null;
+    console.info(
+      `[Agent Voice Văn Bản — BẢN BETA MỚI v${TinyASRMeetingPlugin.BETA_VERSION}] ⭐ Ủng hộ 1 Sao trên GitHub để kích hoạt: ${TinyASRMeetingPlugin.GITHUB_REPO}`
+    );
   }
 
   _dispatchEvent(raw) {
