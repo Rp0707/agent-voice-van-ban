@@ -83,9 +83,6 @@ export class TinyASRMeetingPlugin extends EventEmitter {
     this.wsBase = `${wsProto}//${u.host}`;
     this.room = room;
     this.eventWs = null;
-    console.info(
-      `[Agent Voice Văn Bản — BẢN BETA MỚI v${TinyASRMeetingPlugin.BETA_VERSION}] ⭐ Ủng hộ 1 Sao trên GitHub để kích hoạt: ${TinyASRMeetingPlugin.GITHUB_REPO}`
-    );
   }
 
   _dispatchEvent(raw) {

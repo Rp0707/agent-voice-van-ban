@@ -38,33 +38,13 @@ label.file input { display: none; }
 .empty { color: var(--faint); font-size: 15px; }
 progress { width: 160px; height: 8px; vertical-align: middle; }
 .beta-tag { display: inline-block; font-size: 11px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; padding: 3px 9px; border-radius: 999px; background: linear-gradient(135deg, #f59e0b, #ea580c); color: #fff; vertical-align: middle; margin-left: 8px; }
-.star-backdrop { position: fixed; inset: 0; z-index: 9999; background: rgba(10,10,12,0.86); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; padding: 16px; }
-.star-backdrop[hidden] { display: none !important; }
-.star-box { max-width: 460px; width: 100%; background: var(--surface); border: 1px solid #f59e0b; border-radius: 14px; padding: 22px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
-.star-cta { display: block; text-align: center; text-decoration: none; font-weight: 700; padding: 11px 14px; border-radius: 9px; background: linear-gradient(135deg, #f59e0b, #d97706); color: #fff; margin: 12px 0; }
 </style>
 </head>
 <body>
-<div id="starGateWasm" class="star-backdrop" hidden>
-  <div class="star-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <span class="beta-tag" style="margin-left:0">🚧 BẢN BETA MỚI • v0.2.0-beta.1</span>
-      <span class="sub">by @Rp0707</span>
-    </div>
-    <h2 style="margin:0 0 8px;font-size:18px">Tặng 1 Sao (⭐ Star) trên GitHub để dùng Bản Beta Mới</h2>
-    <div class="sub">Để mở khóa ứng dụng nhận diện giọng nói WebAssembly (75+ ngôn ngữ), vui lòng thả <strong>1 Sao</strong> ủng hộ repo trên GitHub rồi nhập username của bạn:</div>
-    <a class="star-cta" href="https://github.com/Rp0707/agent-voice-van-ban" target="_blank" rel="noopener">⭐ Bước 1: Mở GitHub Rp0707/agent-voice-van-ban &amp; Bấm Star</a>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <input id="wasmStarUser" placeholder="Nhập GitHub Username đã bấm Star…" style="flex:1;min-width:180px;padding:8px 11px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:inherit">
-      <button id="wasmStarVerify" class="primary">🔓 Mở khóa Beta</button>
-    </div>
-    <div id="wasmStarMsg" style="font-size:12.5px;min-height:18px;margin-top:8px;color:#e06a5b"></div>
-  </div>
-</div>
 <main>
   <h1>Agent Voice Văn Bản (WebAssembly)<span class="beta-tag">BẢN BETA MỚI v0.2.0-beta</span></h1>
   <div class="sub">Nhận diện giọng nói 75+ ngôn ngữ chạy trực tiếp trên trình duyệt — Bản Beta Mới phát triển bởi
-    <a href="https://github.com/Rp0707/agent-voice-van-ban" target="_blank" rel="noopener">⭐ Rp0707/agent-voice-van-ban</a></div>
+    <a href="https://github.com/Rp0707/agent-voice-van-ban" target="_blank" rel="noopener">Rp0707/agent-voice-van-ban</a></div>
   <div class="bar">
     <button id="mic" class="primary" disabled>● Record</button>
     <select id="model" disabled></select>
@@ -907,69 +887,7 @@ if (!self.crossOriginIsolated && window.isSecureContext && "serviceWorker" in na
     if (!tried) location.reload();
   }).catch(err => console.warn("sw.js:", err));
 }
-(function initWasmBetaStarGate() {
-  const KEY = "rp0707_agent_voice_beta_star_v1";
-  const REPO = "rp0707/agent-voice-van-ban";
-  const modal = document.getElementById("starGateWasm");
-  const inp = document.getElementById("wasmStarUser");
-  const btn = document.getElementById("wasmStarVerify");
-  const msg = document.getElementById("wasmStarMsg");
-  const launch = () => {
-    modal.hidden = true;
-    boot().catch(err => status("Failed to start: " + esc(err.message)));
-  };
-  let saved = "";
-  try { saved = localStorage.getItem(KEY) || ""; } catch (_) {}
-  if (saved) { launch(); return; }
-  modal.hidden = false;
-  status("🔒 Vui lòng tặng 1 ⭐ Star trên GitHub để mở khóa Bản Beta Mới…");
-
-  async function verify() {
-    const user = inp.value.trim().replace(/^@+/, "");
-    if (!/^[a-zA-Z0-9-]{1,39}$/.test(user)) {
-      msg.textContent = "Vui lòng nhập đúng GitHub Username!";
-      return;
-    }
-    btn.disabled = true;
-    msg.style.color = "var(--accent)";
-    msg.textContent = "Đang kiểm tra ⭐ Star trên GitHub…";
-    try {
-      let ok = false;
-      const r1 = await fetch(`https://api.github.com/users/${encodeURIComponent(user)}/starred?per_page=100`);
-      if (r1.status === 404) {
-        btn.disabled = false;
-        msg.style.color = "#e06a5b";
-        msg.textContent = `Không tìm thấy tài khoản GitHub @${user}!`;
-        return;
-      }
-      if (r1.ok) {
-        const list = await r1.json();
-        ok = Array.isArray(list) && list.some(x => String(x.full_name || "").toLowerCase() === REPO);
-      }
-      if (!ok) {
-        const r2 = await fetch("https://api.github.com/repos/Rp0707/agent-voice-van-ban/stargazers?per_page=100");
-        if (r2.ok) {
-          const sg = await r2.json();
-          ok = Array.isArray(sg) && sg.some(u => String(u.login || "").toLowerCase() === user.toLowerCase());
-        }
-      }
-      btn.disabled = false;
-      if (ok) {
-        try { localStorage.setItem(KEY, user); } catch (_) {}
-        launch();
-      } else {
-        msg.style.color = "#e06a5b";
-        msg.textContent = `Chưa thấy ⭐ Star từ @${user} trên Rp0707/agent-voice-van-ban! Hãy bấm Star ở Bước 1 rồi thử lại nhé.`;
-      }
-    } catch (e) {
-      btn.disabled = false;
-      msg.style.color = "#e06a5b";
-      msg.textContent = "Lỗi kết nối GitHub API: " + e.message;
-    }
-  }
-  btn.onclick = verify;
-  inp.addEventListener("keydown", e => { if (e.key === "Enter") verify(); });
-})();
+boot().catch(err => status("Failed to start: " + esc(err.message)));
 </script>
 </body>
 </html>

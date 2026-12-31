@@ -254,10 +254,6 @@ class TinyASRMeetingPlugin:
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         self.ws_base = f"{ws_scheme}://{parsed.netloc}"
         self.room = room
-        print(
-            f"[Agent Voice Văn Bản — BẢN BETA MỚI v{self.BETA_VERSION}] "
-            f"⭐ Ủng hộ 1 Sao trên GitHub để kích hoạt: {self.GITHUB_REPO}"
-        )
 
         self._partial_handlers: List[Callable[[Dict[str, Any]], None]] = []
         self._commit_handlers: List[Callable[[Dict[str, Any]], None]] = []

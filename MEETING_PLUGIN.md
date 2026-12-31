@@ -1,7 +1,5 @@
 # Agent Voice Văn Bản — TinyASR Real-Time Meeting Plugin (`v0.2.0-beta.1` • BẢN BETA MỚI)
 
-> **⭐ Yêu cầu Kích hoạt Bản Beta Mới**: Tặng **1 Sao (Star)** tại [https://github.com/Rp0707/agent-voice-van-ban](https://github.com/Rp0707/agent-voice-van-ban) để mở khóa Web UI và CLI/Server (`--starred-user <github_username>`).
-
 Custom real-time multi-speaker meeting transcription plugin & live reader dashboard built directly on top of `tinyasr`.
 
 ## Highlights
@@ -23,7 +21,6 @@ Custom real-time multi-speaker meeting transcription plugin & live reader dashbo
 cargo build --release --bin tinyasr-meeting
 
 ./target/release/tinyasr-meeting \
-  --starred-user <YOUR_GITHUB_USERNAME> \
   --host 0.0.0.0 \
   --port 8787 \
   --models-dir models \

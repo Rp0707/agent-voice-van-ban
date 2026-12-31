@@ -3,4 +3,3 @@ examples/
 Cargo.lock
 __pycache__/
 *.pyc
-.tinyasr_beta_star
