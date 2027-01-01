@@ -7,7 +7,7 @@ SERVER="${TINYASR_WS:-ws://127.0.0.1:8787}"
 ROOM="default"
 SPEAKER="meet"
 NAME="Cuộc họp"
-LANG="auto-turn"
+LANG="${TINYASR_LANG:-vi}"
 SOURCE=""
 
 while [[ $# -gt 0 ]]; do

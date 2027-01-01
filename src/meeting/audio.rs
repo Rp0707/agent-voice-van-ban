@@ -4,6 +4,8 @@
 //! (or 44.1 kHz / 24 kHz / 8 kHz) 16-bit signed integer (`s16le`) or float (`f32le`) mono/stereo frames.
 
 use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
+use crate::compat::F32Ext;
 use crate::SAMPLE_RATE;
 
 /// Wire PCM sample encoding coming from an Agent Bot or WebRTC audio track.
@@ -392,6 +394,211 @@ pub fn decode_wav_to_16k_mono_f32(wav: &[u8]) -> Result<Vec<f32>, &'static str> 
     Ok(rs.process_mono_f32(&mono))
 }
 
+/// Live per-speaker signal quality telemetry used to distinguish true digital clipping,
+/// near-silent tracks, and healthy speech levels without guessing from a single `maxPeak`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioSignalStats {
+    pub chunks: u64,
+    pub samples: u64,
+    pub raw_max_peak: f32,
+    pub conditioned_max_peak: f32,
+    pub raw_clipped_samples: u64,
+    pub near_silent_chunks: u64,
+    pub last_rms_dbfs: f32,
+    pub current_gain_db: f32,
+}
+
+#[inline]
+fn linear_to_dbfs(v: f32) -> f32 {
+    if v > 1e-5 {
+        20.0 * v.log10()
+    } else {
+        -100.0
+    }
+}
+
+/// Stateful 16 kHz speech signal conditioner:
+/// 1. 70 Hz 1-pole High-Pass Filter (removes DC offset & 50/60 Hz hum that skew VAD/Fbank energy).
+/// 2. Voice-Gated Deadband AGC (`[-25, -16] dBFS` unity deadband: lifts quiet `-42 dBFS` speech up to `+15.6 dB`,
+///    attenuates hot `0 dBFS` streams, and never boosts background hiss during silence).
+/// 3. C1-continuous rational soft-knee limiter above `0.82` (`-1.7 dBFS`) preventing hard digital clipping.
+#[derive(Clone, Debug)]
+pub struct AudioConditioner {
+    hp_prev_x: f32,
+    hp_prev_y: f32,
+    gain: f32,
+    enabled: bool,
+    stats: AudioSignalStats,
+}
+
+impl Default for AudioConditioner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioConditioner {
+    /// `exp(-2 * pi * 70 / 16000)` for 70 Hz 1-pole high-pass at 16 kHz.
+    const HP_ALPHA_16K: f32 = 0.972_883_4;
+    const KNEE: f32 = 0.82;
+    const HEADROOM: f32 = 0.175;
+
+    pub fn new() -> Self {
+        Self {
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
+            gain: 1.0,
+            enabled: true,
+            stats: AudioSignalStats {
+                last_rms_dbfs: -100.0,
+                current_gain_db: 0.0,
+                ..AudioSignalStats::default()
+            },
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.gain = 1.0;
+        }
+    }
+
+    pub fn stats(&self) -> &AudioSignalStats {
+        &self.stats
+    }
+
+    /// Conditions 16 kHz mono `f32` audio in-place in 40 ms (`640`-sample) frames.
+    pub fn process_16k_in_place(&mut self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        for block in samples.chunks_mut(640) {
+            let n = block.len();
+            self.stats.chunks += 1;
+            self.stats.samples += n as u64;
+
+            let mut hp_sum_sq = 0.0f32;
+            let mut hp_peak = 0.0f32;
+            let mut px = self.hp_prev_x;
+            let mut py = self.hp_prev_y;
+
+            for s in block.iter_mut() {
+                let raw = if s.is_finite() { *s } else { 0.0 };
+                let raw_abs = raw.abs();
+                if raw_abs > self.stats.raw_max_peak {
+                    self.stats.raw_max_peak = raw_abs;
+                }
+                if raw_abs >= 0.999 {
+                    self.stats.raw_clipped_samples += 1;
+                }
+                if self.enabled {
+                    py = Self::HP_ALPHA_16K * (py + raw - px);
+                    px = raw;
+                    *s = py;
+                    let a = py.abs();
+                    if a > hp_peak {
+                        hp_peak = a;
+                    }
+                    hp_sum_sq += py * py;
+                } else {
+                    *s = raw.clamp(-1.0, 1.0);
+                    if raw_abs > hp_peak {
+                        hp_peak = raw_abs;
+                    }
+                    hp_sum_sq += (*s) * (*s);
+                }
+            }
+            self.hp_prev_x = px;
+            self.hp_prev_y = py;
+
+            let hp_rms = (hp_sum_sq / (n as f32)).sqrt();
+            if hp_rms < 0.0022 {
+                self.stats.near_silent_chunks += 1;
+            }
+
+            if !self.enabled {
+                if hp_peak > self.stats.conditioned_max_peak {
+                    self.stats.conditioned_max_peak = hp_peak;
+                }
+                self.stats.last_rms_dbfs = linear_to_dbfs(hp_rms);
+                self.stats.current_gain_db = 0.0;
+                continue;
+            }
+
+            // Voice-gated deadband AGC:
+            // - Silence (< -53 dBFS): relax gain gently toward 1.0 (never boost background noise).
+            // - Quiet speech (-53 .. -25 dBFS): lift smoothly toward -21.4 dBFS (0.085), capped at +15.6 dB (6.0x).
+            // - Healthy speech deadband (-25 .. -16 dBFS): keep current gain (idempotent if browser already conditioned!).
+            // - Loud input (> -16 dBFS or peak * gain > 0.88): fast attack attenuation down to 0.35x (-9.1 dB).
+            if hp_rms < 0.0022 {
+                self.gain += (1.0 - self.gain) * 0.03;
+            } else {
+                let mut desired = self.gain;
+                if hp_rms < 0.056 {
+                    desired = (0.085 / hp_rms.max(0.0022)).min(6.0);
+                } else if hp_rms > 0.16 {
+                    desired = (0.12 / hp_rms).max(0.35);
+                }
+                if hp_peak * desired > 0.88 {
+                    desired = (0.85 / hp_peak.max(1e-4)).max(0.35);
+                }
+                let alpha = if desired < self.gain { 0.40 } else { 0.10 };
+                self.gain += (desired - self.gain) * alpha;
+            }
+
+            let g = self.gain;
+            let mut cond_sum_sq = 0.0f32;
+            let mut cond_peak = 0.0f32;
+
+            for s in block.iter_mut() {
+                let mut y = (*s) * g;
+                let ay = y.abs();
+                // C1-continuous rational soft-knee limiter: slope=1 at KNEE, strictly < KNEE + HEADROOM (0.995)
+                if ay > Self::KNEE {
+                    let u = (ay - Self::KNEE) / Self::HEADROOM;
+                    let soft = Self::KNEE + Self::HEADROOM * (u / (1.0 + u));
+                    y = if y < 0.0 { -soft } else { soft };
+                }
+                let out_abs = y.abs();
+                if out_abs > cond_peak {
+                    cond_peak = out_abs;
+                }
+                cond_sum_sq += y * y;
+                *s = y;
+            }
+
+            if cond_peak > self.stats.conditioned_max_peak {
+                self.stats.conditioned_max_peak = cond_peak;
+            }
+            let cond_rms = (cond_sum_sq / (n as f32)).sqrt();
+            self.stats.last_rms_dbfs = linear_to_dbfs(cond_rms);
+            self.stats.current_gain_db = linear_to_dbfs(self.gain);
+        }
+    }
+}
+
+/// Conditions a complete 16 kHz mono buffer for batch / one-shot transcription (`/v1/audio/transcriptions`),
+/// using a two-pass utterance-aware gain normalization when quiet speech is detected plus soft-knee limiting.
+pub fn condition_batch_16k(samples: &[f32]) -> Vec<f32> {
+    let mut out = samples.to_vec();
+    let mut cond = AudioConditioner::new();
+    // Pre-warm gain estimate on first voiced frame so the very first word of a quiet WAV file is lifted immediately
+    for frame in samples.chunks(640) {
+        let rms = (frame.iter().map(|&x| x * x).sum::<f32>() / (frame.len().max(1) as f32)).sqrt();
+        if rms >= 0.0025 {
+            if rms < 0.056 {
+                cond.gain = (0.085 / rms).min(6.0);
+            } else if rms > 0.18 {
+                cond.gain = (0.12 / rms).max(0.35);
+            }
+            break;
+        }
+    }
+    cond.process_16k_in_place(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +636,42 @@ mod tests {
         let p2 = rs.process_pcm_bytes(&raw[3..], PcmFormat::S16Le, 2);
         assert_eq!(p2.len(), 2);
         assert!((p2[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn conditioner_lifts_quiet_speech_soft_limits_peaks_and_ignores_silence() {
+        let mut cond = AudioConditioner::new();
+
+        // 1. Pure near-silence (-72 dBFS hiss): gain must stay near 1.0 (0 dB), never amplifying hiss
+        let mut silence = alloc::vec![0.0002f32; 6400];
+        for (i, s) in silence.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                *s = -*s;
+            }
+        }
+        cond.process_16k_in_place(&mut silence);
+        assert!(cond.stats().current_gain_db.abs() < 0.5);
+        assert!(cond.stats().near_silent_chunks >= 10);
+
+        // 2. Quiet 400 Hz tone (~ -38 dBFS, peak 0.015): must be lifted smoothly by >= +10 dB
+        let mut quiet: Vec<f32> = (0..16_000)
+            .map(|i| 0.015 * ((i as f32 * 2.0 * core::f32::consts::PI * 400.0) / 16_000.0).sin())
+            .collect();
+        cond.process_16k_in_place(&mut quiet);
+        assert!(
+            cond.stats().current_gain_db > 10.0,
+            "expected quiet voice boost >10dB, got {}dB",
+            cond.stats().current_gain_db
+        );
+        assert!(cond.stats().last_rms_dbfs > -27.0 && cond.stats().last_rms_dbfs < -16.0);
+
+        // 3. Hot clipped transient (amplitude 1.25): soft-limited strictly < 0.995 with raw clipping counted
+        let mut hot: Vec<f32> = (0..3200)
+            .map(|i| if (i / 20) % 2 == 0 { 1.25 } else { -1.25 })
+            .collect();
+        cond.process_16k_in_place(&mut hot);
+        assert!(cond.stats().raw_clipped_samples > 0);
+        assert!(cond.stats().conditioned_max_peak < 0.996);
+        assert!(hot.iter().all(|v| v.abs() < 0.996));
     }
 }

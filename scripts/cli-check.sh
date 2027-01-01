@@ -45,8 +45,12 @@ if rg -n --glob '!models/**' --glob '!bin/**' --glob '!target/**' --glob '!scrip
 fi
 
 echo "[7/7] Checking Linux binary & Rust tests..."
-if [[ -x bin/tinyasr-meeting ]]; then
-  ./bin/tinyasr-meeting --version
+if [[ "$(uname -s)" == "Linux" && -x bin/tinyasr-meeting ]]; then
+  if ! ./bin/tinyasr-meeting --version >/dev/null 2>&1; then
+    echo "WARN: bin/tinyasr-meeting requires newer host libc; scripts/vnbot-start.sh will auto-fallback to portable musl release/cargo."
+  else
+    ./bin/tinyasr-meeting --version
+  fi
 fi
 if command -v cargo >/dev/null 2>&1; then
   cargo test --quiet --lib meeting

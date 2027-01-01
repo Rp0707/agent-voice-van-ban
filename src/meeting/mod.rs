@@ -10,8 +10,8 @@ pub mod engine;
 pub mod gzip;
 
 pub use audio::{
-    PcmFormat, StreamingResampler, decode_pcm_to_mono_f32, decode_wav_to_16k_mono_f32,
-    i16_to_mono_f32,
+    AudioConditioner, AudioSignalStats, PcmFormat, StreamingResampler, condition_batch_16k,
+    decode_pcm_to_mono_f32, decode_wav_to_16k_mono_f32, i16_to_mono_f32,
 };
 pub use compact::{CompactOptions, CompactResult, compact_utterances, estimate_tokens, is_filler_only};
 pub use engine::{

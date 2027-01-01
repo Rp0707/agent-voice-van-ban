@@ -1091,7 +1091,7 @@ fn handle_client(
         let _ = raw_stream.flush();
 
         if path == "/ws/audio" {
-            handle_ws_audio(reader, raw_stream, query, engine_tx);
+            handle_ws_audio(reader, raw_stream, query, engine_tx, pool);
         } else if path == "/ws/events" {
             handle_ws_events(reader, raw_stream, query, engine_tx, subs);
         } else {
@@ -1595,6 +1595,7 @@ fn handle_ws_audio(
     mut writer: TcpStream,
     query: BTreeMap<String, String>,
     engine_tx: Sender<EngineCmd>,
+    pool: &'static ModelPool,
 ) {
     let mut room = query.get("room").cloned().unwrap_or_else(|| "default".into());
     let mut speaker_id = query.get("speaker").cloned().unwrap_or_else(|| "speaker-1".into());
@@ -1602,7 +1603,10 @@ fn handle_ws_audio(
         .get("name")
         .cloned()
         .unwrap_or_else(|| speaker_id.clone());
-    let mut lang = query.get("lang").cloned().unwrap_or_else(|| "auto-turn".into());
+    let mut lang = query
+        .get("lang")
+        .cloned()
+        .unwrap_or_else(|| pool.default_lang().to_string());
     let mut rate = query
         .get("rate")
         .and_then(|s| s.parse::<u32>().ok())

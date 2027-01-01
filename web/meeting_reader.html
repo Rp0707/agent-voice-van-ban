@@ -299,9 +299,9 @@ a.repo-link {
       </label>
       <label>Chế độ ngôn ngữ
         <select id="capLang">
-          <option value="auto-turn">Song ngữ tự động đổi theo câu (auto-turn)</option>
+          <option value="vi" selected>Tiếng Việt + Anh xen kẽ — khuyên dùng (vi)</option>
+          <option value="auto-turn:vi,en">Song ngữ tự đổi câu Việt/Anh (auto-turn:vi,en)</option>
           <option value="auto">Tự động nhận diện (auto)</option>
-          <option value="vi">Tiếng Việt (vi)</option>
           <option value="en">Tiếng Anh (en)</option>
         </select>
       </label>
@@ -471,7 +471,7 @@ a.repo-link {
       langsBadge.title = snap.supported_langs.join(", ");
       const sel = document.getElementById("capLang");
       const prev = sel.value;
-      const existing = new Set(["auto-turn", "auto", "vi", "en"]);
+      const existing = new Set(["auto-turn:vi,en", "auto-turn", "auto", "vi", "en"]);
       for (const code of snap.supported_langs) {
         if (!existing.has(code) && !sel.querySelector(`option[value="${code}"]`)) {
           const opt = document.createElement("option");
@@ -673,6 +673,8 @@ a.repo-link {
 
     const audioOnly = new MediaStream(stream.getAudioTracks());
     const src = audioCtx.createMediaStreamSource(audioOnly);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0.0;
     const proc = audioCtx.createScriptProcessor(4096, 1, 1);
     proc.onaudioprocess = (e) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -685,10 +687,11 @@ a.repo-link {
       ws.send(pcm16.buffer);
     };
     src.connect(proc);
-    proc.connect(audioCtx.destination);
+    proc.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
 
     stream.getAudioTracks()[0].onended = () => stopCapture();
-    activeCapture = { mode, stream, audioCtx, src, proc, ws };
+    activeCapture = { mode, stream, audioCtx, src, proc, silentGain, ws };
 
     const btn = document.getElementById(mode === "tab" ? "tabCaptureBtn" : "micCaptureBtn");
     btn.classList.add("recording");

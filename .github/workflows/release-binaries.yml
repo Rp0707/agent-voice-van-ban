@@ -2,6 +2,9 @@ name: Build & Release tinyasr-meeting Binaries
 
 on:
   push:
+    branches:
+      - feat/meeting-plugin
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -15,23 +18,48 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Pure-static musl Linux binary: ZERO GLIBC dependency (runs on Ubuntu 18.04..24.04+, Debian 10..13, Alpine, CentOS!)
           - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
             asset: tinyasr-meeting-linux-x86_64
-            bin: target/release/tinyasr-meeting
+            bin: target/x86_64-unknown-linux-musl/release/tinyasr-meeting
+            musl: true
           - os: macos-latest
+            target: aarch64-apple-darwin
             asset: tinyasr-meeting-macos-arm64
-            bin: target/release/tinyasr-meeting
+            bin: target/aarch64-apple-darwin/release/tinyasr-meeting
+            musl: false
           - os: windows-latest
+            target: x86_64-pc-windows-msvc
             asset: tinyasr-meeting-windows-x86_64.exe
-            bin: target/release/tinyasr-meeting.exe
+            bin: target/x86_64-pc-windows-msvc/release/tinyasr-meeting.exe
+            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           filter: blob:none
+      - name: Install musl toolchain (Linux zero-GLIBC static build)
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Run Rust DSP & Meeting Engine unit tests
+        run: |
+          cargo test --lib meeting
+          cargo test --bin tinyasr-meeting
       - name: Build tinyasr-meeting release binary
-        run: cargo build --release --bin tinyasr-meeting
+        run: cargo build --release --target ${{ matrix.target }} --bin tinyasr-meeting
+      - name: Verify zero GLIBC dynamic dependency on Linux
+        if: matrix.musl
+        run: |
+          file "${{ matrix.bin }}"
+          if ldd "${{ matrix.bin }}" 2>&1 | grep -q "libc.so"; then
+            echo "ERROR: Expected static musl binary without glibc dependency!" >&2
+            exit 1
+          fi
+          "${{ matrix.bin }}" --version
       - name: Stage release artifact
         shell: bash
         run: |

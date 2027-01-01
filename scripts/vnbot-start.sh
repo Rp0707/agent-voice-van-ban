@@ -12,11 +12,18 @@ THREADS="${TINYASR_THREADS:-4}"
 MODELS_DIR="${TINYASR_MODELS_DIR:-$ROOT_DIR/models}"
 REPO="Rp0707/agent-voice-van-ban"
 
+can_run_bin() {
+  local candidate="$1"
+  [[ -x "$candidate" ]] && "$candidate" --version >/dev/null 2>&1
+}
+
 BIN=""
-if [[ -x "$ROOT_DIR/bin/tinyasr-meeting" ]]; then
-  BIN="$ROOT_DIR/bin/tinyasr-meeting"
-elif [[ -x "$ROOT_DIR/target/release/tinyasr-meeting" ]]; then
+if can_run_bin "$ROOT_DIR/target/release/tinyasr-meeting"; then
   BIN="$ROOT_DIR/target/release/tinyasr-meeting"
+elif can_run_bin "$ROOT_DIR/bin/tinyasr-meeting"; then
+  BIN="$ROOT_DIR/bin/tinyasr-meeting"
+elif [[ -x "$ROOT_DIR/bin/tinyasr-meeting" ]]; then
+  echo "[vnbot-start] Local bin/tinyasr-meeting cannot run on this host libc (e.g. older GLIBC); resolving portable binary..." >&2
 fi
 
 if [[ -z "$BIN" ]]; then
@@ -33,13 +40,14 @@ if [[ -z "$BIN" ]]; then
 
   if [[ -n "$ASSET" ]]; then
     mkdir -p "$ROOT_DIR/bin"
+    DL_TMP="$ROOT_DIR/bin/.tinyasr-meeting.download"
     URL="https://github.com/$REPO/releases/latest/download/$ASSET"
     echo "[vnbot-start] Downloading prebuilt binary ($ASSET) — no Rust/cargo required..."
-    if curl -fsSL "$URL" -o "$ROOT_DIR/bin/tinyasr-meeting"; then
-      chmod +x "$ROOT_DIR/bin/tinyasr-meeting"
+    if curl -fsSL "$URL" -o "$DL_TMP" && chmod +x "$DL_TMP" && can_run_bin "$DL_TMP"; then
+      mv -f "$DL_TMP" "$ROOT_DIR/bin/tinyasr-meeting"
       BIN="$ROOT_DIR/bin/tinyasr-meeting"
     else
-      rm -f "$ROOT_DIR/bin/tinyasr-meeting"
+      rm -f "$DL_TMP"
     fi
   fi
 fi

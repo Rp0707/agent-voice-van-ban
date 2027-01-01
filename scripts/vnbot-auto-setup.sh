@@ -12,13 +12,29 @@ MODELS_DIR="${TINYASR_MODELS_DIR:-$ROOT_DIR/models}"
 LOG_FILE="${TINYASR_LOG:-/tmp/tinyasr-meeting.log}"
 PID_FILE="${TINYASR_PID:-/tmp/tinyasr-meeting-${PORT}.pid}"
 BASE_URL="http://${HOST}:${PORT}"
+FORCE_RESTART="${TINYASR_RESTART:-0}"
+for arg in "$@"; do
+  if [[ "$arg" == "--restart" ]]; then
+    FORCE_RESTART="1"
+  fi
+done
 
 is_healthy() {
   curl -fsS --max-time 2 "${BASE_URL}/api/health" >/dev/null 2>&1
 }
 
+if [[ "$FORCE_RESTART" == "1" ]] && is_healthy; then
+  echo "[auto-setup] Đang khởi động lại tiến trình tinyasr-meeting cũ để nạp bản cập nhật mới..."
+  if [[ -f "$PID_FILE" ]]; then
+    kill "$(cat "$PID_FILE" 2>/dev/null || true)" 2>/dev/null || true
+    rm -f "$PID_FILE"
+  fi
+  pkill -f "tinyasr-meeting.*--port ${PORT}" 2>/dev/null || true
+  sleep 0.5
+fi
+
 if is_healthy; then
-  echo "[auto-setup] Server đã chạy sẵn tại ${BASE_URL} (tái sử dụng tiến trình hiện tại)."
+  echo "[auto-setup] Server đã chạy sẵn tại ${BASE_URL} (tái sử dụng tiến trình hiện tại; truyền --restart nếu muốn nạp binary mới)."
 else
   echo "[auto-setup] Đang khởi động tinyasr-meeting nền tại ${BASE_URL} (không cần cargo/Rust)..."
   nohup env \

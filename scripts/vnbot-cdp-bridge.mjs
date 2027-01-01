@@ -209,7 +209,8 @@ function parseArgs() {
     cdp: process.env.CDP_URL || "",
     server: process.env.TINYASR_WS || "ws://127.0.0.1:8787",
     room: "default",
-    lang: "auto-turn",
+    // Default to `vi` (TZF7 Zapformer c6 natively supports full Vietnamese diacritics + inline English code-switching!)
+    lang: process.env.TINYASR_LANG || "vi",
     match: "meet.google.com",
   };
   const a = process.argv.slice(2);
@@ -393,34 +394,61 @@ async function runOnce(cfg) {
         try {
           const { meta, b64 } = JSON.parse(msg.params.payload);
           const pcm = Buffer.from(b64, "base64");
+          const samples = Math.floor(pcm.length / 2);
           let peak = 0;
+          let sumSq = 0;
+          let clipped = 0;
           for (let i = 0; i + 1 < pcm.length; i += 2) {
-            const v = Math.abs(pcm.readInt16LE(i));
+            const s = pcm.readInt16LE(i);
+            const v = s < 0 ? -s : s;
             if (v > peak) peak = v;
+            if (v >= 32760) clipped++;
+            const norm = s / 32768;
+            sumSq += norm * norm;
           }
+          const chunkRms = samples > 0 ? Math.sqrt(sumSq / samples) : 0;
+
           const ws = getOrOpenAudioWs(meta);
+          if (!ws._stats) {
+            ws._stats = { chunks: 0, maxPeak: 0, sumRms: 0, clippedSamples: 0, totalSamples: 0, silentChunks: 0 };
+          }
+          const st = ws._stats;
+          st.chunks++;
+          if (peak > st.maxPeak) st.maxPeak = peak;
+          st.sumRms += chunkRms;
+          st.clippedSamples += clipped;
+          st.totalSamples += samples;
+          if (chunkRms < 0.003) st.silentChunks++;
+
           if (ws.readyState === 1) {
             ws.sendBinary(pcm);
           } else if (ws.readyState === 0 && ws._queue.length < 32) {
             ws._queue.push(pcm);
           }
-          // Auto-flush speaker after 1.2s of silence following real speech so short utterances commit immediately!
-          if (peak > 120) {
+          // Non-destructive idle flush: tinyasr's Silero VAD + neural EOU head already commits sentences naturally
+          // during the 1.76s trailing silence while preserving 4s left-context. Only flush after 4.5s of complete
+          // stream inactivity (after browser speech gate went to sleep) so open tails never hang indefinitely.
+          if (peak > 80) {
             ws._hadSpeech = true;
-            if (ws._flushTimer) clearTimeout(ws._flushTimer);
-            ws._flushTimer = setTimeout(() => {
-              if (ws._hadSpeech && ws.readyState === 1) {
-                ws._hadSpeech = false;
-                ws.sendText('{"type":"flush"}');
-              }
-            }, 1200);
           }
+          if (ws._flushTimer) clearTimeout(ws._flushTimer);
+          ws._flushTimer = setTimeout(() => {
+            if (ws._hadSpeech && ws.readyState === 1) {
+              ws._hadSpeech = false;
+              ws.sendText('{"type":"flush"}');
+            }
+          }, 4500);
+
           forwardedFrames++;
           if (forwardedFrames === 1 || forwardedFrames % 25 === 0) {
-            const dbfs = peak > 0 ? (20 * Math.log10(peak / 32768)).toFixed(1) : "-inf";
+            const avgRms = st.chunks > 0 ? st.sumRms / st.chunks : 0;
+            const rmsDbfs = avgRms > 1e-6 ? (20 * Math.log10(avgRms)).toFixed(1) : "-inf";
+            const peakDbfs = st.maxPeak > 0 ? (20 * Math.log10(st.maxPeak / 32768)).toFixed(1) : "-inf";
+            const clipPct = st.totalSamples > 0 ? ((st.clippedSamples * 100) / st.totalSamples).toFixed(3) : "0.000";
             console.log(
-              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B, peak=${peak} [${dbfs} dBFS], rate=${meta.rate || 16000}) -> tinyasr-meeting (room=${meta.room || cfg.room})`
+              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B, speaker=${meta.speaker || "meet"}, avgRms=${rmsDbfs}dBFS, winMaxPeak=${st.maxPeak} [${peakDbfs}dBFS], clip=${st.clippedSamples} [${clipPct}%], quietChunks=${st.silentChunks}/${st.chunks}, lang=${meta.lang || cfg.lang}) -> tinyasr-meeting (room=${meta.room || cfg.room})`
             );
+            ws._stats = { chunks: 0, maxPeak: 0, sumRms: 0, clippedSamples: 0, totalSamples: 0, silentChunks: 0 };
           }
         } catch (err) {
           console.error("[cdp-bridge] Bad frame:", err.message);

@@ -14,16 +14,19 @@ Phát triển custom trên nền engine on-device siêu nhẹ [`dkaraush/tinyasr
 
 ```mermaid
 flowchart LR
-    Meet["Google Meet / Zoom / Teams\n(Trình duyệt Máy bot — không cần /dev/snd)"] -->|"MediaStreamTrackProcessor\n+ 3-tap 16kHz + -52 dBFS gate"| Hook["meet_webrtc_hook.js (v5)"]
-    Hook -->|"CDP Runtime.addBinding\n(vượt CSP 100%)"| Bridge["vnbot-cdp-bridge.mjs\n(Browser-flatten CDP + auto-flush 1.2s)"]
-    Bridge -->|"PCM 16kHz s16le"| Rust["tinyasr-meeting (Rust thuần)\n38 model INT4 (75+ ngôn ngữ)"]
+    Meet["Google Meet / Zoom / Teams\n(Trình duyệt Máy bot — không cần /dev/snd)"] -->|"SFU Active-Gated Mixer\n+ 7-tap 16kHz + AGC/Soft-Limiter\n+ 320ms Pre-Roll"| Hook["meet_webrtc_hook.js (v6)"]
+    Hook -->|"CDP Runtime.addBinding\n(vượt CSP 100%)"| Bridge["vnbot-cdp-bridge.mjs\n(Browser-flatten CDP + RMS/Clip telemetry)"]
+    Bridge -->|"PCM 16kHz s16le"| Rust["tinyasr-meeting (Rust thuần, static musl)\n38 model INT4 (vi + English code-switching)"]
     Rust -->|"0 token lúc nghe"| API["API Tiết Kiệm Token\n/api/agent/delta | /api/hooks | /api/agent/wait\n/v1/audio/transcriptions | /mcp"]
     API -->|"Chỉ gọi 1 lần khi hỏi\nhoặc khi trúng từ khóa"| Bot["VNBot / AI Agent"]
 ```
 
 ### Điểm tối ưu nổi bật
-- **Hiệu năng nghe học từ `dkaraush/tinyasr/web/`**: hạ tần số 48 kHz → 16 kHz bằng bộ lọc chống răng cưa 3-tap ngay trong trình duyệt (nhẹ hơn 3× băng thông), cổng lọc im lặng `-52 dBFS`, dùng `MediaStreamTrackProcessor` + driver `<audio muted>` (không cần `/dev/snd` hay PulseAudio trên VPS/container Linux).
-- **Cầu nối CDP miễn nhiễm CSP (`scripts/vnbot-cdp-bridge.mjs`)**: nối qua Browser-level CDP (`Target.attachToTarget({ flatten: true })`) chạy song song êm ru với Playwright của VNBot, tự reconnect, dùng `node:net` RFC 6455 thuần (chạy được từ Node 16/18/20/22+, 0 npm package), tự động `flush` sau `1.2s` khoảng lặng.
+- **Hook âm thanh v6 (SFU Active-Gated Mixer + Studio AGC/Soft-Limiter + 320ms Pre-Roll)**:
+  - Tự động gộp các kênh WebRTC SFU của Google Meet (`activeTracks=3..6`) bằng cổng năng lượng thông minh (`>-58 dBFS` + trộn đẳng công suất `1/sqrt(K)`), loại trừ track im lặng, chặn thu trùng microphone local (`getUserMedia`) và bỏ qua âm báo UI (`join/chat chime`).
+  - Chuỗi xử lý tín hiệu `70 Hz High-Pass` + `7-tap Hamming Low-Pass 16 kHz` + **Deadband Voice-Gated AGC** (kéo tiếng nói nhỏ `-42 dBFS` lên vùng chuẩn `-21 dBFS` mà không kích nhiễu nền, ghim mềm đỉnh lớn qua `Soft-Knee Limiter` chống clipping `32767`) + **đệm Pre-Roll `320 ms`** giữ trọn phụ âm đầu câu tiếng Việt.
+- **Cầu nối CDP miễn nhiễm CSP (`scripts/vnbot-cdp-bridge.mjs`)**: nối qua Browser-level CDP (`Target.attachToTarget({ flatten: true })`) chạy song song êm ru với Playwright của VNBot, mặc định `--lang vi` (model `vi.tzf` Zapformer c6 hỗ trợ sẵn tiếng Việt đầy đủ dấu thanh + tiếng Anh xen kẽ code-switching không trễ Auto-LID), đo thực tế `avgRms (dBFS)`, `winMaxPeak` và `clip%`, giữ nguyên ngữ cảnh 4 giây của `Session` thay vì cắt cưỡng bức mỗi 1.2s.
+- **Tương thích mọi bản Linux (0 lỗi `GLIBC_2.39`)**: CI xuất bản binary Linux tĩnh `x86_64-unknown-linux-musl` hoàn toàn không phụ thuộc `glibc`, kèm cơ chế tự kiểm tra thực thi (`--version`) trong `scripts/vnbot-start.sh` và cờ `--restart` trong `scripts/vnbot-auto-setup.sh`.
 - **0 token LLM khi đang nghe họp (`src/meeting/compact.rs`)**:
   - Rust tự chép lời, gộp câu cùng người nói, lọc từ đệm (`ừm`, `ờ`, `uh`), lọc trùng và khóa trần `max_tokens`.
   - **Không lặp vòng LLM poll**: chỉ gọi `GET /api/agent/delta?format=text&max_tokens=350` 1 lần khi hỏi, hoặc đăng ký **Rust Push Webhook (`POST /api/hooks`)** / **Long-Poll (`GET /api/agent/wait`)** để chỉ đánh thức agent khi có từ khóa (`watch=VNBot,deadline`).

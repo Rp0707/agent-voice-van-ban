@@ -14,7 +14,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::lid::Model as LidModel;
-use crate::meeting::audio::{PcmFormat, StreamingResampler};
+use crate::meeting::audio::{
+    AudioConditioner, PcmFormat, StreamingResampler, condition_batch_16k,
+};
 use crate::meeting::gzip::decode_maybe_gz;
 use crate::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Event, Files, Models, Options, SAMPLE_RATE, Session, Word};
 
@@ -24,8 +26,11 @@ const LID_MIN_SPEECH_SAMPLES: usize = (SAMPLE_RATE as usize * 11) / 10; // 1.1 s
 const LID_FLUSH_MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize / 4; // 0.25 s
 /// Maximum raw audio buffered while waiting for voiced speech during Auto-LID (12 s @ 16 kHz).
 const LID_MAX_BUFFER_SAMPLES: usize = 12 * SAMPLE_RATE as usize;
-/// Minimum LID probability required to override `default_lang`.
+/// Minimum LID probability required when `tinylid` agrees with `default_lang`.
 const LID_MIN_CONFIDENCE: f32 = 0.35;
+/// Higher LID probability required to switch AWAY from `default_lang` (prevents short noisy tonal clips
+/// in Vietnamese meetings from falsely jumping into Thai/Cantonese/Khmer across 75 candidate languages).
+const LID_SWITCH_CONFIDENCE: f32 = 0.62;
 
 /// Join `tinyasr::Word` tokens into readable text respecting `w.join` (no leading space for CJK/Khmer/linebreaks).
 pub fn join_words(words: &[Word]) -> String {
@@ -148,7 +153,9 @@ pub struct ModelPool {
     models: Vec<Models>,
     /// Lowercase language code -> `(model_index, canonical_model_lang_code)` for eagerly loaded models.
     lang_map: BTreeMap<String, (usize, String)>,
-    /// Ordered unique candidate codes across all available models (preloaded + lazy on disk) for `tinylid::detect`.
+    /// Hot preloaded candidate codes (used by default `auto` / `auto-turn` so short utterances don't gamble across 75 lazy languages).
+    eager_candidates: Vec<String>,
+    /// Ordered unique candidate codes across all available models (preloaded + lazy on disk) for `auto-all` & `supported_langs`.
     candidates: Vec<String>,
     lid: Option<LidModel>,
     default_lang: String,
@@ -229,9 +236,12 @@ impl ModelPool {
             candidates.first().cloned().unwrap_or_else(|| "en".to_string())
         };
 
+        let eager_candidates = candidates.clone();
+
         Ok(Self {
             models,
             lang_map,
+            eager_candidates,
             candidates,
             lid,
             default_lang,
@@ -469,8 +479,17 @@ impl ModelPool {
         ))
     }
 
-    /// Runs `tinylid` over 16 kHz mono audio, returning `(voiced_speech_samples, Option<(canonical_lang, probability)>)`.
+    /// Runs `tinylid` over 16 kHz mono audio across all loaded/indexed languages, returning `(voiced_speech_samples, Option<(canonical_lang, probability)>)`.
     pub fn detect_language(&self, audio_16k: &[f32]) -> (usize, Option<(String, f32)>) {
+        self.detect_language_scoped(audio_16k, &self.candidates)
+    }
+
+    /// Runs `tinylid` restricted to `allowed` candidate codes (or hot preloaded candidates when `allowed` is empty).
+    pub fn detect_language_scoped(
+        &self,
+        audio_16k: &[f32],
+        allowed: &[String],
+    ) -> (usize, Option<(String, f32)>) {
         let Some(ref lid) = self.lid else {
             return (audio_16k.len(), Some((self.default_lang.clone(), 1.0)));
         };
@@ -479,9 +498,81 @@ impl ModelPool {
         if voiced_len == 0 {
             return (0, None);
         }
-        let cand_refs: Vec<&str> = self.candidates.iter().map(|s| s.as_str()).collect();
+        let active_cands: &[String] = if !allowed.is_empty() {
+            allowed
+        } else if !self.eager_candidates.is_empty() {
+            &self.eager_candidates
+        } else {
+            &self.candidates
+        };
+        let cand_refs: Vec<&str> = active_cands.iter().map(|s| s.as_str()).collect();
         let detected = lid.detect(audio_16k, &cand_refs).map(|(code, p)| (code, p));
         (voiced_len, detected)
+    }
+
+    /// Applies asymmetric hysteresis so `default_lang` (e.g. `"vi"`) is retained unless another language
+    /// reaches strong confidence (`>= LID_SWITCH_CONFIDENCE`).
+    fn choose_lid_lang(&self, det: Option<(String, f32)>) -> (String, f32) {
+        let def = self.default_lang();
+        let def_base = def.split(['-', '_']).next().unwrap_or(def);
+        match det {
+            Some((l, p)) => {
+                let l_base = l.split(['-', '_']).next().unwrap_or(l.as_str());
+                if l_base.eq_ignore_ascii_case(def_base) && p >= LID_MIN_CONFIDENCE {
+                    (l, p)
+                } else if p >= LID_SWITCH_CONFIDENCE {
+                    (l, p)
+                } else {
+                    (def.to_string(), p)
+                }
+            }
+            None => (def.to_string(), 0.0),
+        }
+    }
+
+    /// Resolves a list of canonical candidate codes for scoped `auto` / `auto-turn` specs.
+    fn resolve_auto_scope(&self, scope_spec: Option<&str>, allow_all_75: bool) -> Vec<String> {
+        if let Some(csv) = scope_spec {
+            let mut out = Vec::new();
+            for item in csv.split([',', ';', '+']) {
+                let t = item.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok((_, canon)) = self.resolve_lang(t) {
+                    if !out.contains(&canon) {
+                        out.push(canon);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if allow_all_75 {
+            return self.candidates.clone();
+        }
+        // Default Vietnamese-first bilingual scope (`vi` + `en`) when `vi` is default_lang, preventing accidental
+        // switches into Russian/Spanish/Thai on 1s noisy WebRTC chunks while still supporting English turns!
+        if self.default_lang.eq_ignore_ascii_case("vi") {
+            let mut vi_en = Vec::new();
+            if let Ok((_, vi_c)) = self.resolve_lang("vi") {
+                vi_en.push(vi_c);
+            }
+            if let Ok((_, en_c)) = self.resolve_lang("en") {
+                if !vi_en.contains(&en_c) {
+                    vi_en.push(en_c);
+                }
+            }
+            if vi_en.len() >= 2 {
+                return vi_en;
+            }
+        }
+        if !self.eager_candidates.is_empty() {
+            self.eager_candidates.clone()
+        } else {
+            self.candidates.clone()
+        }
     }
 }
 
@@ -766,7 +857,9 @@ struct SpeakerStream<'pool> {
     speaker_name: String,
     strategy: LangStrategy,
     active_lang: String,
+    lid_allowed: Vec<String>,
     resampler: StreamingResampler,
+    conditioner: AudioConditioner,
     session: Option<Session<'pool>>,
     /// Meeting timeline offset (ms from room creation) corresponding to `0.0s` of the current `Session` or `lid_buf`.
     session_anchor_ms: u64,
@@ -793,29 +886,46 @@ impl<'pool> SpeakerStream<'pool> {
         low_cpu: bool,
     ) -> Result<Self, String> {
         let spec = lang_spec.trim();
-        let (strategy, active_lang, session) = if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
-            if pool.has_lid() && pool.supported_langs().len() > 1 {
-                (LangStrategy::AutoOnce, pool.default_lang().to_string(), None)
+        let (mode_head, scope_tail) = match spec.split_once(':') {
+            Some((h, t)) => (h.trim(), Some(t.trim())),
+            None => (spec, None),
+        };
+        let is_auto_once = mode_head.is_empty()
+            || mode_head.eq_ignore_ascii_case("auto")
+            || mode_head.eq_ignore_ascii_case("auto-all");
+        let is_auto_turn = mode_head.eq_ignore_ascii_case("auto-turn")
+            || mode_head.eq_ignore_ascii_case("bilingual")
+            || mode_head.eq_ignore_ascii_case("auto-turn-all");
+        let allow_all_75 = mode_head.eq_ignore_ascii_case("auto-all")
+            || mode_head.eq_ignore_ascii_case("auto-turn-all");
+
+        let (strategy, active_lang, lid_allowed, session) = if is_auto_once {
+            let allowed = pool.resolve_auto_scope(scope_tail, allow_all_75);
+            if pool.has_lid() && allowed.len() > 1 {
+                (LangStrategy::AutoOnce, pool.default_lang().to_string(), allowed, None)
             } else {
-                let (m, canon) = pool.resolve_lang(pool.default_lang())?;
+                let target = allowed.first().map_or(pool.default_lang(), |s| s.as_str());
+                let (m, canon) = pool.resolve_lang(target)?;
                 let mut s = Session::new(m, &canon, Self::make_opts(beam, low_cpu))?;
                 ctx.apply_to_session(&mut s);
-                (LangStrategy::Fixed, canon, Some(s))
+                (LangStrategy::Fixed, canon, Vec::new(), Some(s))
             }
-        } else if spec.eq_ignore_ascii_case("auto-turn") || spec.eq_ignore_ascii_case("bilingual") {
-            if pool.has_lid() && pool.supported_langs().len() > 1 {
-                (LangStrategy::AutoPerTurn, pool.default_lang().to_string(), None)
+        } else if is_auto_turn {
+            let allowed = pool.resolve_auto_scope(scope_tail, allow_all_75);
+            if pool.has_lid() && allowed.len() > 1 {
+                (LangStrategy::AutoPerTurn, pool.default_lang().to_string(), allowed, None)
             } else {
-                let (m, canon) = pool.resolve_lang(pool.default_lang())?;
+                let target = allowed.first().map_or(pool.default_lang(), |s| s.as_str());
+                let (m, canon) = pool.resolve_lang(target)?;
                 let mut s = Session::new(m, &canon, Self::make_opts(beam, low_cpu))?;
                 ctx.apply_to_session(&mut s);
-                (LangStrategy::Fixed, canon, Some(s))
+                (LangStrategy::Fixed, canon, Vec::new(), Some(s))
             }
         } else {
             let (m, canon) = pool.resolve_lang(spec)?;
             let mut s = Session::new(m, &canon, Self::make_opts(beam, low_cpu))?;
             ctx.apply_to_session(&mut s);
-            (LangStrategy::Fixed, canon, Some(s))
+            (LangStrategy::Fixed, canon, Vec::new(), Some(s))
         };
 
         Ok(Self {
@@ -823,7 +933,9 @@ impl<'pool> SpeakerStream<'pool> {
             speaker_name,
             strategy,
             active_lang,
+            lid_allowed,
             resampler: StreamingResampler::new(sample_rate),
+            conditioner: AudioConditioner::new(),
             session,
             session_anchor_ms: anchor_ms,
             session_samples: 0,
@@ -1031,7 +1143,9 @@ impl<'pool> MeetingRoom<'pool> {
         let pcm_16k = {
             let sp = self.speakers.get_mut(id).unwrap();
             sp.resampler.set_src_rate(sample_rate);
-            sp.resampler.process_pcm_bytes(pcm_bytes, format, channels)
+            let mut resampled = sp.resampler.process_pcm_bytes(pcm_bytes, format, channels);
+            sp.conditioner.process_16k_in_place(&mut resampled);
+            resampled
         };
         if !pcm_16k.is_empty() {
             self.push_f32_16k_internal(id, &pcm_16k, now_wall_ms, &mut events)?;
@@ -1039,7 +1153,7 @@ impl<'pool> MeetingRoom<'pool> {
         Ok(events)
     }
 
-    /// Feeds already-normalized 16 kHz mono `f32` audio for `speaker_id`.
+    /// Feeds 16 kHz mono `f32` audio for `speaker_id` (passing through `AudioConditioner` deadband AGC + soft limiter).
     pub fn push_f32_16k(
         &mut self,
         speaker_id: &str,
@@ -1054,7 +1168,13 @@ impl<'pool> MeetingRoom<'pool> {
             events.push(joined);
         }
         if !pcm_16k.is_empty() {
-            self.push_f32_16k_internal(id, pcm_16k, now_wall_ms, &mut events)?;
+            let conditioned = {
+                let sp = self.speakers.get_mut(id).unwrap();
+                let mut buf = pcm_16k.to_vec();
+                sp.conditioner.process_16k_in_place(&mut buf);
+                buf
+            };
+            self.push_f32_16k_internal(id, &conditioned, now_wall_ms, &mut events)?;
         }
         Ok(events)
     }
@@ -1093,16 +1213,11 @@ impl<'pool> MeetingRoom<'pool> {
             let chosen = {
                 let sp = self.speakers.get_mut(speaker_id).unwrap();
                 sp.lid_samples_since_check = 0;
-                let (voiced, det) = pool.detect_language(&sp.lid_buf);
+                let (voiced, det) = pool.detect_language_scoped(&sp.lid_buf, &sp.lid_allowed);
                 let short_turn_ready = voiced >= LID_FLUSH_MIN_SPEECH_SAMPLES
                     && sp.lid_buf.len() >= (SAMPLE_RATE as usize * 2);
                 if voiced >= LID_MIN_SPEECH_SAMPLES || short_turn_ready {
-                    let (lang, conf) = match det {
-                        Some((l, p)) if p >= LID_MIN_CONFIDENCE => (l, p),
-                        Some((_, p)) => (pool.default_lang().to_string(), p),
-                        None => (pool.default_lang().to_string(), 0.0),
-                    };
-                    Some((lang, conf))
+                    Some(pool.choose_lid_lang(det))
                 } else {
                     None
                 }
@@ -1305,19 +1420,16 @@ impl<'pool> MeetingRoom<'pool> {
                 return events;
             };
             if sp.session.is_none() && !sp.lid_buf.is_empty() {
-                Some(core::mem::take(&mut sp.lid_buf))
+                Some((core::mem::take(&mut sp.lid_buf), sp.lid_allowed.clone()))
             } else {
                 None
             }
         };
 
-        if let Some(buf) = pending_lid {
-            let (voiced, det) = self.pool.detect_language(&buf);
+        if let Some((buf, allowed)) = pending_lid {
+            let (voiced, det) = self.pool.detect_language_scoped(&buf, &allowed);
             if voiced >= LID_FLUSH_MIN_SPEECH_SAMPLES {
-                let (lang, conf) = match det {
-                    Some((l, p)) if p >= LID_MIN_CONFIDENCE => (l, p),
-                    _ => (self.pool.default_lang().to_string(), 0.0),
-                };
+                let (lang, conf) = self.pool.choose_lid_lang(det);
                 if let Ok((m, canon)) = self.pool.resolve_lang(&lang) {
                     if let Some(sp) = self.speakers.get_mut(speaker_id) {
                         if let Ok(mut s) = Session::new(m, &canon, SpeakerStream::make_opts(sp.beam, sp.low_cpu)) {
@@ -1546,6 +1658,29 @@ impl<'pool> MeetingRoom<'pool> {
             o.push_str(&p.end_ms.to_string());
             o.push('}');
         }
+        o.push_str("],\"audio_health\":[");
+        for (i, sp) in self.speakers.values().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let st = sp.conditioner.stats();
+            o.push_str("{\"speaker_id\":");
+            json_escape(&sp.speaker_id, &mut o);
+            o.push_str(",\"speaker_name\":");
+            json_escape(&sp.speaker_name, &mut o);
+            o.push_str(",\"lang_mode\":");
+            json_escape(&sp.lang_mode_label(), &mut o);
+            o.push_str(&alloc::format!(
+                ",\"chunks\":{},\"rms_dbfs\":{:.1},\"raw_max_peak\":{:.4},\"max_peak\":{:.4},\"raw_clipped_samples\":{},\"near_silent_chunks\":{},\"gain_db\":{:.1}}}",
+                st.chunks,
+                st.last_rms_dbfs,
+                st.raw_max_peak,
+                st.conditioned_max_peak,
+                st.raw_clipped_samples,
+                st.near_silent_chunks,
+                st.current_gain_db
+            ));
+        }
         o.push_str("]}");
         o
     }
@@ -1588,14 +1723,13 @@ impl ModelPool {
         if samples_16k.is_empty() {
             return Ok((String::new(), self.default_lang().to_string()));
         }
+        let conditioned = condition_batch_16k(samples_16k);
         let chosen_lang = match lang.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
             Some(l) => l.to_string(),
             None => {
-                let (_voiced, det) = self.detect_language(samples_16k);
-                match det {
-                    Some((l, p)) if p >= LID_MIN_CONFIDENCE => l,
-                    _ => self.default_lang().to_string(),
-                }
+                let allowed = self.resolve_auto_scope(None, false);
+                let (_voiced, det) = self.detect_language_scoped(&conditioned, &allowed);
+                self.choose_lid_lang(det).0
             }
         };
         let (models, canon) = self.resolve_lang(&chosen_lang)?;
@@ -1618,7 +1752,7 @@ impl ModelPool {
             }
         }
         let mut parts: Vec<String> = Vec::new();
-        for chunk in samples_16k.chunks(SAMPLE_RATE as usize) {
+        for chunk in conditioned.chunks(SAMPLE_RATE as usize) {
             for ev in session.push(chunk) {
                 if let Event::Commit(words) = ev {
                     let t = join_words(&words);
