@@ -35,10 +35,14 @@ Sau khi `vnbot-auto-setup.sh` chạy xong, bot trả lời **ngắn gọn bằng
    - *(Không yêu cầu người dùng dán khóa bí mật vào khung chat; nếu dùng Recall.ai thì nhập trực tiếp trong ô cài đặt của VNBot.)*
 3. **Trạng thái bắt âm thanh Meet (nếu có):** báo rõ máy bot có sẵn `parec`/`pw-record` hay chưa, và tôn trọng quyền vào phòng / thông báo ghi âm của cuộc họp.
 
-## Bước 3 — Quy tắc tiết kiệm token khi bot đọc cuộc họp
+## Bước 3 — Quy tắc SIÊU TIẾT KIỆM TOKEN (Ưu tiên API — KHÔNG lặp vòng LLM!)
 
-- **KHÔNG** đọc `GET /api/transcript?format=json` trừ khi cần debug.
-- **LUÔN** dùng MCP tool `meeting_delta(room="default", since_seq=<cursor>, max_tokens=250)` hoặc `GET /api/agent/delta?room=default&since_seq=<cursor>&max_tokens=250&format=text`.
-- Lưu lại `cursor=...` sau mỗi lần gọi; khi không có ai nói mới server chỉ trả `cursor=N (no new speech)` (~5 token).
-- Khi chỉ cần trực từ khóa (ví dụ tên người dùng hoặc "VNBot"), truyền thêm `watch="VNBot,deadline,chốt"`.
-- Trước khi họp, gọi `meeting_context(title, agenda, hotwords)` 1 lần để nhận dạng chuẩn tên riêng.
+- **TUYỆT ĐỐI KHÔNG** cho LLM lặp vòng poll theo con trỏ mỗi vài giây (mỗi lượt LLM đều gửi lại toàn bộ lịch sử chat + system prompt → rất tốn token!).
+- **Cơ chế đúng (0 token khi đang nghe họp):**
+  1. **Rust tự nghe & nén cục bộ (0 token LLM):** `tinyasr-meeting` tự chép lời, gộp câu cùng người nói, bỏ từ đệm (`ừm`, `ờ`, `uh`) và giữ sẵn bộ đệm trên RAM.
+  2. **Đọc theo yêu cầu qua HTTP API (1 gọi duy nhất khi người dùng hỏi):**
+     ```bash
+     curl -s "http://127.0.0.1:8787/api/agent/delta?room=default&max_tokens=350&format=text"
+     ```
+  3. **Tự đẩy sự kiện bằng Rust Webhook API (0 token lúc im lặng):** đăng ký `POST http://127.0.0.1:8787/api/hooks` kèm `watch: ["VNBot","chốt","deadline"]` (hoặc chờ nền bằng `GET /api/agent/wait?watch=VNBot&timeout=25` ở tiến trình shell ngoài LLM) — chỉ gọi LLM khi thực sự có từ khóa.
+  4. **Dùng thẳng OpenAI STT API (`/v1/audio/transcriptions`)** trong Cài đặt Giọng nói của VNBot để không tốn thêm schema MCP nào.

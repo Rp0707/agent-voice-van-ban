@@ -7,16 +7,16 @@ description: Đọc nội dung cuộc họp thời gian thực (Việt/Anh & 75+
 
 Dùng plugin này để đọc cuộc họp real-time mà **không tốn nhiều token**. Mọi bước gộp câu, lọc từ thừa (`ừm`, `ờ`, `uh`), lọc trùng và giới hạn ngân sách token đều chạy sẵn bằng Rust trên server `tinyasr-meeting` (`http://127.0.0.1:8787`).
 
-## Quy tắc tiết kiệm token (BẮT BUỘC)
+## Quy tắc tiết kiệm token (ƯU TIÊN API — KHÔNG LẶP VÒNG LLM)
 
-1. **Luôn dùng `meeting_delta` kèm `since_seq`**:
-   - Lần đầu gọi: `meeting_delta(room="default", since_seq=0, max_tokens=250)` → lưu lại giá trị `cursor=...` trả về.
-   - Các lần sau: truyền `since_seq=<cursor cũ>`. Nếu chưa có ai nói mới, server trả `cursor=N (no new speech)` (~5 token).
-2. **Dùng `watch` khi chỉ cần trực lệnh / từ khóa**:
-   - Ví dụ `meeting_delta(since_seq=12, watch="VNBot,deadline,chốt")` — Rust tự lọc, tiết kiệm 90%+ token.
-3. **Bơm từ khóa trước khi họp** bằng `meeting_context(title, agenda, hotwords)` để nhận dạng đúng tên riêng & thuật ngữ.
-4. **Chỉ gọi `meeting_summary_input(max_tokens=800)`** khi người dùng yêu cầu tóm tắt toàn bộ cuộc họp.
-5. **Không đọc raw `/api/transcript?format=json`** trừ khi cần debug — luôn ưu tiên MCP `meeting_delta` hoặc `GET /api/agent/delta?format=text`.
+1. **KHÔNG lặp vòng gọi tool bằng LLM** (mỗi lượt LLM đều tốn token lịch sử hội thoại). Hãy để server Rust tự nghe & nén ở nền (**0 token**).
+2. **Chỉ gọi 1 lần khi người dùng hỏi** (hoặc khi cần tóm tắt):
+   - Qua HTTP API trực tiếp (ít tốn nhất): `GET http://127.0.0.1:8787/api/agent/delta?room=default&max_tokens=350&format=text`
+   - Hoặc qua MCP: `meeting_delta(room="default", max_tokens=350)` / `meeting_summary_input(max_tokens=800)`.
+3. **Chế độ trực từ khóa 0 token (Rust Push / Long-Poll API)**:
+   - Đăng ký webhook đẩy sự kiện: `POST /api/hooks` với `{"room":"default","url":"...","watch":["VNBot","deadline"],"max_tokens":250}`
+   - Hoặc chờ bằng shell ngoài LLM: `GET /api/agent/wait?room=default&watch=VNBot&timeout=25&format=text`.
+4. **Bơm từ khóa trước khi họp** bằng `POST /api/context` (hoặc `meeting_context`) để nhận dạng chuẩn tên riêng & thuật ngữ.
 
 ## Khởi chạy nhanh trên máy bot (không cần cài Rust/cargo)
 

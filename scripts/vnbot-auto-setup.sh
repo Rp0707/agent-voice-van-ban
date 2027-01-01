@@ -80,20 +80,25 @@ MCP_SERVER_CHECK: ${MCP_OK} (${BASE_URL}/mcp — tools: meeting_delta, meeting_c
 AUDIO_CAPTURE_TOOL: ${CAPTURE_TOOL}
 LOG_FILE: ${LOG_FILE}
 
---- HƯỚNG DẪN KẾT NỐI TRONG GIAO DIỆN VNBOT ---
-1. Cài Plugin MCP (đọc cuộc họp siêu ít token):
-   VNBot -> Tích hợp -> Cài Plugin -> dán URL:
-   https://github.com/Rp0707/agent-voice-van-ban/tree/feat/meeting-plugin/vnbot-plugin
-
-2. Gắn STT cục bộ cho "Ghi âm cuộc họp trực tiếp" & Giọng nói (không tốn phí API):
+--- HƯỚNG DẪN KẾT NỐI TRONG GIAO DIỆN VNBOT (ƯU TIÊN API — 0 TOKEN KHI NGHE HỌP) ---
+1. [KHUYÊN DÙNG — ÍT TOKEN NHẤT] Gắn STT API cục bộ cho "Ghi âm cuộc họp trực tiếp" & Giọng nói:
    VNBot -> Cài đặt -> Giọng nói -> OpenAI-Compatible:
    - Base URL: ${BASE_URL}/v1
    - Model:    tinyasr-auto (hoặc tinyasr-vi)
 
-3. Màn hình đọc phụ đề trực tiếp:
+2. API đọc nhanh 1 lần khi hỏi & Webhook tự đẩy (KHÔNG lặp vòng LLM):
+   - Đọc 1 lần:  GET  ${BASE_URL}/api/agent/delta?room=default&max_tokens=350&format=text
+   - Chờ sự kiện: GET ${BASE_URL}/api/agent/wait?room=default&watch=VNBot&timeout=25&format=text
+   - Đẩy Webhook: POST ${BASE_URL}/api/hooks  {"room":"default","url":"...","watch":["VNBot","deadline"]}
+
+3. (Tùy chọn) Cài Plugin MCP nếu muốn bot có sẵn tool:
+   VNBot -> Tích hợp -> Cài Plugin -> dán URL:
+   https://github.com/Rp0707/agent-voice-van-ban/tree/feat/meeting-plugin/vnbot-plugin
+
+4. Màn hình đọc phụ đề trực tiếp:
    ${BASE_URL}/
 
-4. Nếu đang mở Google Meet/Zoom trên trình duyệt máy bot, chạy thêm để đẩy tiếng vào:
+5. Nếu đang mở Google Meet/Zoom trên trình duyệt máy bot, chạy thêm để đẩy tiếng vào:
    bash ./scripts/vnbot-meet-capture.sh --room default --lang auto-turn
 =========================================================
 EOF

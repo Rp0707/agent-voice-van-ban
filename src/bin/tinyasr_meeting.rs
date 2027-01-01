@@ -93,6 +93,20 @@ enum EngineCmd {
 
 type SubscriberList = Arc<Mutex<Vec<(String, Sender<String>)>>>;
 
+#[derive(Clone)]
+struct WebhookRule {
+    id: u64,
+    room: String,
+    url: String,
+    watch: Vec<String>,
+    max_tokens: usize,
+    cooldown_ms: u64,
+    last_fired_ms: u64,
+    last_seq: u64,
+}
+
+type HookList = Arc<Mutex<Vec<WebhookRule>>>;
+
 fn broadcast_events(subs: &SubscriberList, room: &str, events: &[MeetingEvent]) {
     if events.is_empty() {
         return;
@@ -115,7 +129,88 @@ fn broadcast_events(subs: &SubscriberList, room: &str, events: &[MeetingEvent]) 
     });
 }
 
-fn run_engine_actor(pool: &'static ModelPool, rx: Receiver<EngineCmd>, subs: SubscriberList) {
+/// Evaluates registered Rust webhooks on newly committed utterances.
+/// Fires an async HTTP POST ONLY when watch keywords match and cooldown has elapsed (0 LLM tokens while idle!).
+fn maybe_dispatch_webhooks(
+    hooks: &HookList,
+    room_key: &str,
+    room: &MeetingRoom<'_>,
+    events: &[MeetingEvent],
+) {
+    let commits: Vec<&tinyasr::meeting::Utterance> = events
+        .iter()
+        .filter_map(|e| match e {
+            MeetingEvent::Commit(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    if commits.is_empty() {
+        return;
+    }
+    let now = now_wall_ms();
+    let mut to_send: Vec<(String, String)> = Vec::new();
+
+    if let Ok(mut guard) = hooks.lock() {
+        for h in guard.iter_mut() {
+            if h.room != "*" && h.room != room_key {
+                continue;
+            }
+            if now.saturating_sub(h.last_fired_ms) < h.cooldown_ms {
+                continue;
+            }
+            let matched = if h.watch.is_empty() {
+                true
+            } else {
+                commits.iter().any(|u| {
+                    let low = u.text.to_lowercase();
+                    h.watch.iter().any(|kw| low.contains(kw.as_str()))
+                })
+            };
+            if !matched {
+                continue;
+            }
+            let opts = CompactOptions {
+                since_seq: h.last_seq,
+                max_tokens: h.max_tokens,
+                watch_keywords: h.watch.clone(),
+                ..Default::default()
+            };
+            let res = room.format_compact(&opts);
+            if res.text.is_empty() {
+                continue;
+            }
+            h.last_fired_ms = now;
+            h.last_seq = res.cursor;
+            to_send.push((h.url.clone(), res.to_json()));
+        }
+    }
+
+    for (url, payload) in to_send {
+        thread::spawn(move || {
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-fsS",
+                    "--max-time",
+                    "8",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload,
+                    &url,
+                ])
+                .output();
+        });
+    }
+}
+
+fn run_engine_actor(
+    pool: &'static ModelPool,
+    rx: Receiver<EngineCmd>,
+    subs: SubscriberList,
+    hooks: HookList,
+) {
     let mut rooms: BTreeMap<String, MeetingRoom<'static>> = BTreeMap::new();
 
     let ensure_room = |rooms: &mut BTreeMap<String, MeetingRoom<'static>>, name: &str| {
@@ -152,17 +247,21 @@ fn run_engine_actor(pool: &'static ModelPool, rx: Receiver<EngineCmd>, subs: Sub
                 );
                 if let Ok(ref evs) = res {
                     broadcast_events(&subs, &rkey, evs);
+                    maybe_dispatch_webhooks(&hooks, &rkey, rooms.get(&rkey).unwrap(), evs);
                 }
                 let _ = reply.send(res);
             }
             EngineCmd::FlushSpeaker { room, speaker_id, reply } => {
                 let rkey = ensure_room(&mut rooms, &room);
-                let r = rooms.get_mut(&rkey).unwrap();
-                let evs = match speaker_id {
-                    Some(ref sp) if !sp.trim().is_empty() => r.flush_speaker(sp.trim(), now_wall_ms()),
-                    _ => r.flush_all(now_wall_ms()),
+                let evs = {
+                    let r = rooms.get_mut(&rkey).unwrap();
+                    match speaker_id {
+                        Some(ref sp) if !sp.trim().is_empty() => r.flush_speaker(sp.trim(), now_wall_ms()),
+                        _ => r.flush_all(now_wall_ms()),
+                    }
                 };
                 broadcast_events(&subs, &rkey, &evs);
+                maybe_dispatch_webhooks(&hooks, &rkey, rooms.get(&rkey).unwrap(), &evs);
                 let _ = reply.send(evs);
             }
             EngineCmd::SetSpeakerLang { room, speaker_id, lang, reply } => {
@@ -927,6 +1026,7 @@ fn handle_client(
     engine_tx: Sender<EngineCmd>,
     pool: &'static ModelPool,
     subs: SubscriberList,
+    hooks: HookList,
     meta: Arc<ServerMeta>,
 ) {
     let _ = raw_stream.set_nodelay(true);
@@ -1100,6 +1200,166 @@ fn handle_client(
                 }
             }
             let _ = send_http(&mut raw_stream, "500 Internal Server Error", "text/plain", b"Engine offline");
+        }
+        ("GET", "/api/agent/wait") => {
+            // Event-driven long-polling HTTP API: blocks with 0% CPU until new speech arrives (or timeout),
+            // so external bots/scripts NEVER waste LLM tokens polling on idle silence!
+            let room = query.get("room").cloned().unwrap_or_else(|| "default".into());
+            let timeout_sec = query
+                .get("timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(25)
+                .min(120);
+            let opts = CompactOptions {
+                since_seq: query.get("since_seq").and_then(|s| s.parse().ok()).unwrap_or(0),
+                max_tokens: query.get("max_tokens").and_then(|s| s.parse().ok()).unwrap_or(320),
+                merge_gap_ms: query.get("merge_gap_ms").and_then(|s| s.parse().ok()).unwrap_or(15_000),
+                drop_fillers: query.get("drop_fillers").map_or(true, |v| v != "0" && v != "false"),
+                dedup: query.get("dedup").map_or(true, |v| v != "0" && v != "false"),
+                include_timestamps: query.get("timestamps").map_or(true, |v| v != "0" && v != "false"),
+                include_partial: false,
+                watch_keywords: query.get("watch").map(|s| split_csv(s)).unwrap_or_default(),
+                speakers: query.get("speakers").map(|s| split_csv(s)).unwrap_or_default(),
+            };
+            let fmt = query.get("format").map_or("json", |s| s.as_str());
+
+            // 1. Check immediately if matching new speech already exists
+            let fetch_now = || -> Option<CompactResult> {
+                let (tx, rx) = mpsc::channel();
+                engine_tx
+                    .send(EngineCmd::GetCompactDelta {
+                        room: room.clone(),
+                        opts: opts.clone(),
+                        reply: tx,
+                    })
+                    .ok()?;
+                rx.recv().ok()
+            };
+
+            let mut result = match fetch_now() {
+                Some(r) => r,
+                None => {
+                    let _ = send_http(&mut raw_stream, "500 Internal Server Error", "text/plain", b"Engine offline");
+                    return;
+                }
+            };
+
+            // 2. If nothing new yet, subscribe and wait for a commit event up to `timeout_sec`
+            if result.text.is_empty() && timeout_sec > 0 {
+                let (sub_tx, sub_rx) = mpsc::channel::<String>();
+                if let Ok(mut g) = subs.lock() {
+                    g.push((room.clone(), sub_tx));
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+                while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+                    match sub_rx.recv_timeout(rem) {
+                        Ok(ev_json) => {
+                            if ev_json.contains("\"type\":\"commit\"") {
+                                if let Some(r) = fetch_now() {
+                                    result = r;
+                                    if !result.text.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            if fmt == "text" || fmt == "plain" || fmt == "mcp" {
+                let out = result.to_mcp_text();
+                let _ = send_http(&mut raw_stream, "200 OK", "text/plain; charset=utf-8", out.as_bytes());
+            } else {
+                let out = result.to_json();
+                let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
+            }
+        }
+        ("GET", "/api/hooks") => {
+            let mut o = String::from("{\"hooks\":[");
+            if let Ok(guard) = hooks.lock() {
+                for (i, h) in guard.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    o.push_str("{\"id\":");
+                    o.push_str(&h.id.to_string());
+                    o.push_str(",\"room\":");
+                    json_escape(&h.room, &mut o);
+                    o.push_str(",\"url\":");
+                    json_escape(&h.url, &mut o);
+                    o.push_str(",\"max_tokens\":");
+                    o.push_str(&h.max_tokens.to_string());
+                    o.push_str(",\"cooldown_ms\":");
+                    o.push_str(&h.cooldown_ms.to_string());
+                    o.push_str(",\"watch\":[");
+                    for (j, w) in h.watch.iter().enumerate() {
+                        if j > 0 {
+                            o.push(',');
+                        }
+                        json_escape(w, &mut o);
+                    }
+                    o.push_str("]}");
+                }
+            }
+            o.push_str("]}");
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", o.as_bytes());
+        }
+        ("POST", "/api/hooks") => {
+            let body_str = String::from_utf8_lossy(&body);
+            let url = json_get_str(&body_str, "url").unwrap_or_default();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                let _ = send_http(
+                    &mut raw_stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"Missing valid http(s) 'url' field"}"#,
+                );
+                return;
+            }
+            let room = json_get_str(&body_str, "room").unwrap_or_else(|| "default".into());
+            let mut watch: Vec<String> = json_get_str_array(&body_str, "watch")
+                .into_iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if watch.is_empty() {
+                if let Some(csv) = json_get_str(&body_str, "watch") {
+                    watch = split_csv(&csv).into_iter().map(|s| s.to_lowercase()).collect();
+                }
+            }
+            let max_tokens = json_get_u64(&body_str, "max_tokens").unwrap_or(250) as usize;
+            let cooldown_ms = json_get_u64(&body_str, "cooldown_ms").unwrap_or(5_000);
+            let id = now_wall_ms();
+            if let Ok(mut guard) = hooks.lock() {
+                guard.push(WebhookRule {
+                    id,
+                    room: room.clone(),
+                    url: url.clone(),
+                    watch,
+                    max_tokens,
+                    cooldown_ms,
+                    last_fired_ms: 0,
+                    last_seq: 0,
+                });
+            }
+            let resp = format!("{{\"ok\":true,\"id\":{id},\"room\":\"{room}\"}}");
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes());
+        }
+        ("DELETE", "/api/hooks") => {
+            let id = query.get("id").and_then(|s| s.parse::<u64>().ok());
+            let mut removed = 0usize;
+            if let Ok(mut guard) = hooks.lock() {
+                let before = guard.len();
+                match id {
+                    Some(target) => guard.retain(|h| h.id != target),
+                    None => guard.clear(),
+                }
+                removed = before - guard.len();
+            }
+            let resp = format!("{{\"ok\":true,\"removed\":{removed}}}");
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes());
         }
         ("POST", "/mcp") => {
             let body_str = String::from_utf8_lossy(&body);
@@ -1718,24 +1978,28 @@ fn main() {
     let leaked_pool: &'static ModelPool = Box::leak(Box::new(pool));
     let (engine_tx, engine_rx) = mpsc::channel::<EngineCmd>();
     let subs: SubscriberList = Arc::new(Mutex::new(Vec::new()));
+    let hooks: HookList = Arc::new(Mutex::new(Vec::new()));
 
     let subs_actor = Arc::clone(&subs);
-    thread::spawn(move || run_engine_actor(leaked_pool, engine_rx, subs_actor));
+    let hooks_actor = Arc::clone(&hooks);
+    thread::spawn(move || run_engine_actor(leaked_pool, engine_rx, subs_actor, hooks_actor));
 
     eprintln!("[tinyasr-meeting] Listening on http://{bind_addr}");
     eprintln!("  • Live Reader UI:   http://{bind_addr}/");
-    eprintln!("  • VNBot MCP Server: http://{bind_addr}/mcp  (Streamable HTTP — ultra-low-token tools)");
     eprintln!("  • VNBot OpenAI STT: http://{bind_addr}/v1/audio/transcriptions  (GET /v1/models)");
-    eprintln!("  • Agent Delta REST: http://{bind_addr}/api/agent/delta?room=default&since_seq=0&max_tokens=300");
+    eprintln!("  • Zero-Token Push:  POST http://{bind_addr}/api/hooks  (Rust pushes ONLY on keyword match)");
+    eprintln!("  • Long-Poll Wait:   GET  http://{bind_addr}/api/agent/wait?room=default&watch=VNBot&timeout=25");
+    eprintln!("  • On-Demand REST:   GET  http://{bind_addr}/api/agent/delta?room=default&max_tokens=300&format=text");
+    eprintln!("  • VNBot MCP Server: http://{bind_addr}/mcp  (Streamable HTTP)");
     eprintln!("  • Audio WebSocket:  ws://{bind_addr}/ws/audio?room=default&speaker=bot&lang=auto-turn&rate=48000&format=s16le");
-    eprintln!("  • Events WebSocket: ws://{bind_addr}/ws/events?room=default");
 
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
             let tx = engine_tx.clone();
             let s = Arc::clone(&subs);
+            let h = Arc::clone(&hooks);
             let m = Arc::clone(&meta);
-            thread::spawn(move || handle_client(stream, tx, leaked_pool, s, m));
+            thread::spawn(move || handle_client(stream, tx, leaked_pool, s, h, m));
         }
     }
 }
