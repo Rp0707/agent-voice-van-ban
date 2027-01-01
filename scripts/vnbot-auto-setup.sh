@@ -91,9 +91,9 @@ LOG_FILE: ${LOG_FILE}
    - Chờ sự kiện: GET ${BASE_URL}/api/agent/wait?room=default&watch=VNBot&timeout=25&format=text
    - Đẩy Webhook: POST ${BASE_URL}/api/hooks  {"room":"default","url":"...","watch":["VNBot","deadline"]}
 
-3. (Tùy chọn) Cài Plugin MCP nếu muốn bot có sẵn tool:
-   VNBot -> Tích hợp -> Cài Plugin -> dán URL:
-   https://github.com/Rp0707/agent-voice-van-ban/tree/feat/meeting-plugin/vnbot-plugin
+3. (Tùy chọn trên Desktop / Self-host) Cài Plugin MCP:
+   VNBot -> Kết nối ứng dụng -> + -> Từ GitHub -> dán URL:
+   https://github.com/Rp0707/agent-voice-van-ban#vnbot-plugin
 
 4. Màn hình đọc phụ đề trực tiếp:
    ${BASE_URL}/

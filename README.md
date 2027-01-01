@@ -13,32 +13,32 @@
 
 ---
 
-## Tích hợp Trực Tiếp vào VNBot (3 Cách Cắm Là Chạy)
+## Tích hợp Trực Tiếp vào VNBot (Hỗ trợ cả Windows & Linux)
 
-### Cách 1: Cài Plugin VNBot (MCP Streamable HTTP — Siêu Ít Token)
-Trong **VNBot → Tích hợp → Cài Plugin**, dán trực tiếp đường dẫn subfolder plugin nhẹ (<20 KB):
+### Cách 1: Cài Plugin VNBot (Desktop / Self-host — MCP Streamable HTTP)
+Trong **VNBot → `🔌 Kết nối ứng dụng` → `+` → `Từ GitHub`**, dán trực tiếp:
 ```text
-https://github.com/Rp0707/agent-voice-van-ban/tree/feat/meeting-plugin/vnbot-plugin
+https://github.com/Rp0707/agent-voice-van-ban#vnbot-plugin
 ```
-VNBot sẽ tự nhận:
-- **MCP Server (`http://127.0.0.1:8787/mcp`)** chạy bằng Rust thuần (`meeting_delta`, `meeting_context`, `meeting_summary_input`, `meeting_status`).
-- **Agent Skill (`meeting-voice`)** hướng dẫn bot luôn dùng con trỏ `since_seq` + `watch` để tiết kiệm tối đa token.
 
-### Cách 2: Dùng làm STT Cục Bộ cho "Ghi âm cuộc họp trực tiếp" & Giọng nói VNBot (Thay Whisper Cloud / Recall.ai)
+### Cách 2: Dùng làm STT Cục Bộ cho "Ghi âm cuộc họp trực tiếp" & Giọng nói VNBot (Khuyên dùng — 0 tốn token LLM)
 Server tích hợp sẵn chuẩn **OpenAI-Compatible STT** (`POST /v1/audio/transcriptions` + `GET /v1/models`) giải mã WAV trực tiếp bằng Rust thuần:
-- Vào **VNBot → Cài đặt → Giọng nói → OpenAI-Compatible**
-- **STT Base URL**: `http://127.0.0.1:8787/v1`
+- Vào **VNBot → Cài đặt → Giọng nói → Nhà cung cấp: Tự lưu trữ (Self-hosted)**
+- **STT Base URL**: `http://127.0.0.1:8787/v1` *(trên VPS Docker dùng IP `docker0`, vd `http://172.17.0.1:8787/v1`)*
 - **STT Model**: `tinyasr-auto` (tự nhận 75+ ngôn ngữ) hoặc `tinyasr-vi` / `whisper-1`
 
-### Cách 3: Chạy Ngay Trên Máy Bot VNBot (Không Cần Cài Rust / `cargo`)
-Máy bot Linux của VNBot không cài sẵn `cargo`? Chỉ cần chạy:
-```bash
-# Tự dùng binary dựng sẵn (hoặc tải bản release Linux) — không cần Rust/cargo:
-./scripts/vnbot-start.sh
-
-# Bắt trực tiếp âm thanh Google Meet / Zoom / Teams đang mở trong trình duyệt máy bot:
-./scripts/vnbot-meet-capture.sh --room default --lang auto-turn
-```
+### Cách 3: Chạy Nhanh Trên Cả Linux & Windows (Không Cần Cài Rust / `cargo`)
+- **Linux / VPS / Máy bot VNBot** (đã kèm sẵn binary `bin/tinyasr-meeting`):
+  ```bash
+  bash ./scripts/vnbot-auto-setup.sh
+  ```
+- **Windows (PowerShell / bấm đúp `.bat`)** (tự tải `tinyasr-meeting-windows-x86_64.exe` từ Releases nếu máy không có Rust):
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\vnbot-auto-setup.ps1
+  # Hoặc bấm đúp: scripts\vnbot-start.bat
+  ```
+- **Bắt tiếng Google Meet / Zoom ngay trên trình duyệt không cần card âm thanh (`/dev/snd`)**:
+  Bơm `plugins/browser_bot/meet_webrtc_hook.js` (chạy được cả **trước lẫn sau khi đã vào phòng** — tự quét thẻ `<audio>`/`<video>` đang phát!).
 
 ---
 
