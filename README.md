@@ -1,5 +1,9 @@
 # Agent Voice Văn Bản (`agent-voice-van-ban`) — 🚧 BẢN BETA MỚI (`v0.3.0-beta.1` • Tối ưu cho VNBot & Siêu Ít Token)
 
+> [!TIP]
+> **Dành cho VNBot / AI Agent (Tự động cài 1 lệnh, siêu ít token):**
+> Đọc [`AGENTS.md`](AGENTS.md) và chạy ngay `bash ./scripts/vnbot-auto-setup.sh` (KHÔNG chạy `cargo build`, binary Linux đã dựng sẵn tại `bin/tinyasr-meeting`), sau đó gửi lại cho người dùng phần hướng dẫn kết nối trong giao diện VNBot.
+
 > [!NOTE]
 > **Bản Beta Mới (`v0.3.0-beta.1`)** của **Agent Voice Văn Bản** ([@Rp0707](https://github.com/Rp0707)) — thiết kế **chuẩn tương thích trực tiếp với [VNBot](https://github.com/aikingcorp-spec/VNBot)** và tối ưu **giảm 60–90% token** cho AI Agent hoàn toàn bằng **Rust thuần**.
 
