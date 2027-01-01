@@ -365,13 +365,28 @@ async function runOnce(cfg) {
       } catch {
         return;
       }
+      if (msg.error) {
+        console.error(`[cdp-bridge] CDP method error (id=${msg.id}):`, JSON.stringify(msg.error));
+        return;
+      }
+      if (msg.result?.exceptionDetails) {
+        console.error(
+          `[cdp-bridge] Page JS exception (id=${msg.id}):`,
+          msg.result.exceptionDetails.text || JSON.stringify(msg.result.exceptionDetails)
+        );
+        return;
+      }
       if (useBrowserFlatten && msg.id === attachReqId && msg.result?.sessionId) {
         sessionId = msg.result.sessionId;
         initTargetSession();
         return;
       }
       if (msg.id === statusReqId && msg.result?.result?.value) {
-        console.log(`[cdp-bridge] Hook status (forwarded=${forwardedFrames}): ${msg.result.result.value}`);
+        const val = String(msg.result.result.value);
+        console.log(`[cdp-bridge] Hook status (forwarded=${forwardedFrames}): ${val}`);
+        if (val.includes('"activeTracks":0')) {
+          console.log("[cdp-bridge] TIP: activeTracks=0 -> reload the Meet tab ONCE while bridge is Active so addScriptToEvaluateOnNewDocument hooks RTCPeerConnection + WebAudio!");
+        }
         return;
       }
       if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__tinyasrCdpSend") {
