@@ -9,9 +9,10 @@ cd "$ROOT_DIR"
 echo "[1/6] Checking shell script syntax..."
 bash -n scripts/vnbot-start.sh scripts/vnbot-auto-setup.sh scripts/vnbot-meet-capture.sh scripts/cli-check.sh
 
-echo "[2/6] Checking JS/Node syntax..."
+echo "[2/7] Checking JS/Node syntax..."
 node --check plugins/browser_bot/meet_webrtc_hook.js
 node --check plugins/node/tinyasr_meeting_plugin.mjs
+node --check scripts/vnbot-cdp-bridge.mjs
 
 echo "[3/6] Checking Python syntax..."
 python3 -m py_compile plugins/python/tinyasr_meeting_plugin.py

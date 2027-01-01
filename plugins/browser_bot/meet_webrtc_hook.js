@@ -97,7 +97,8 @@
 
     let sentNonZero = false;
     proc.onaudioprocess = (ev) => {
-      if (!useCdpBridge && (!ws || ws.readyState !== WebSocket.OPEN)) return;
+      const cdpNow = typeof window.__tinyasrSendPcm === "function";
+      if (!cdpNow && (!ws || ws.readyState !== WebSocket.OPEN)) return;
       const input = ev.inputBuffer.getChannelData(0);
       let energy = 0;
       for (let i = 0; i < input.length; i += 8) energy += Math.abs(input[i]);
@@ -109,13 +110,14 @@
         const s = Math.max(-1, Math.min(1, input[i]));
         pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
       }
-      if (useCdpBridge) {
+      if (cdpNow) {
         try {
           window.__tinyasrSendPcm(
             { room: cfg.room, speaker: speakerId, name: speakerName, lang: cfg.lang, rate },
             arrayBufferToBase64(pcm16.buffer)
           );
           totalFramesSent++;
+          lastError = null;
         } catch (err) {
           lastError = String(err);
         }
@@ -245,16 +247,21 @@
 
   const newlyAttached = scanLiveMediaElements();
 
-  window.__TINYASR_HOOK_STATUS__ = () => ({
-    hooked: true,
-    activeTracks: activeTracks.size,
-    wsOpen: Array.from(activeTracks.values()).filter((x) => x.useCdpBridge || (x.ws && x.ws.readyState === WebSocket.OPEN)).length,
-    framesSent: totalFramesSent,
-    transport: typeof window.__tinyasrSendPcm === "function" ? "cdp-bridge" : "websocket",
-    hookedSources,
-    lastError,
-    config: getConfig(),
-  });
+  window.__TINYASR_HOOK_STATUS__ = () => {
+    const cdpNow = typeof window.__tinyasrSendPcm === "function";
+    return {
+      hooked: true,
+      activeTracks: activeTracks.size,
+      wsOpen: cdpNow
+        ? activeTracks.size
+        : Array.from(activeTracks.values()).filter((x) => x.ws && x.ws.readyState === WebSocket.OPEN).length,
+      framesSent: totalFramesSent,
+      transport: cdpNow ? "cdp-bridge" : "websocket",
+      hookedSources,
+      lastError: cdpNow ? null : lastError,
+      config: getConfig(),
+    };
+  };
 
   window.TinyASRBotHook = {
     attachRemoteAudioTrack,
