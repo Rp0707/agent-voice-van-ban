@@ -326,6 +326,9 @@ async function runOnce(cfg) {
       return id;
     };
 
+    let statusReqId = -1;
+    let heartbeatTimer = null;
+
     const initTargetSession = () => {
       sendCdp("Runtime.enable");
       sendCdp("Page.enable");
@@ -335,6 +338,16 @@ async function runOnce(cfg) {
       console.log(
         `[cdp-bridge] Active! (session=${sessionId || "direct"}) Listening for Meet audio frames...`
       );
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      const pollStatus = () => {
+        if (cdpWs.readyState !== 1) return;
+        statusReqId = sendCdp("Runtime.evaluate", {
+          expression: "typeof window.__TINYASR_HOOK_STATUS__==='function'?JSON.stringify(window.__TINYASR_HOOK_STATUS__()):'no-hook'",
+          returnByValue: true,
+        });
+      };
+      setTimeout(pollStatus, 1500);
+      heartbeatTimer = setInterval(pollStatus, 5000);
     };
 
     cdpWs.on("open", () => {
@@ -355,6 +368,10 @@ async function runOnce(cfg) {
       if (useBrowserFlatten && msg.id === attachReqId && msg.result?.sessionId) {
         sessionId = msg.result.sessionId;
         initTargetSession();
+        return;
+      }
+      if (msg.id === statusReqId && msg.result?.result?.value) {
+        console.log(`[cdp-bridge] Hook status (forwarded=${forwardedFrames}): ${msg.result.result.value}`);
         return;
       }
       if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__tinyasrCdpSend") {
@@ -384,6 +401,7 @@ async function runOnce(cfg) {
     });
 
     cdpWs.on("close", (code, reason) => {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       console.log(`[cdp-bridge] CDP closed (code=${code || 0}${reason ? `, reason=${reason}` : ""}). Will reconnect...`);
       for (const ws of audioSockets.values()) ws.close();
       resolve();

@@ -10,6 +10,17 @@
  *   4. Supports live CSP-safe CDP bridge (`window.__tinyasrSendPcm`) that switches dynamically without reloading Meet.
  */
 (() => {
+  const HOOK_VER = 4;
+  const prevTracks =
+    window.TinyASRBotHook && window.TinyASRBotHook.activeTracks instanceof Map
+      ? Array.from(window.TinyASRBotHook.activeTracks.values())
+      : [];
+  const needHotUpgrade = window.__TINYASR_HOOK_VERSION__ !== HOOK_VER && prevTracks.length > 0;
+  if (needHotUpgrade && window.TinyASRBotHook && typeof window.TinyASRBotHook.stopAll === "function") {
+    try { window.TinyASRBotHook.stopAll(); } catch {}
+  }
+  window.__TINYASR_HOOK_VERSION__ = HOOK_VER;
+
   const activeTracks = (window.TinyASRBotHook && window.TinyASRBotHook.activeTracks) || new Map();
   let trackSeq = 1;
   let totalFramesSent = 0;
@@ -296,7 +307,7 @@
     };
 
     mediaTrack.addEventListener("ended", cleanup);
-    activeTracks.set(mediaTrack.id, { speakerId, speakerName, captureMode, ws, cleanup });
+    activeTracks.set(mediaTrack.id, { speakerId, speakerName, captureMode, mediaTrack, ws, cleanup });
     return true;
   }
 
@@ -396,6 +407,13 @@
     setInterval(scanLiveMediaElements, 2000);
   }
 
+  if (needHotUpgrade) {
+    for (const prev of prevTracks) {
+      if (prev && prev.mediaTrack) {
+        attachRemoteAudioTrack(prev.mediaTrack, prev.speakerName, "rtc");
+      }
+    }
+  }
   const newlyAttached = scanLiveMediaElements();
 
   window.__TINYASR_HOOK_STATUS__ = () => {

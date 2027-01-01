@@ -1094,7 +1094,9 @@ impl<'pool> MeetingRoom<'pool> {
                 let sp = self.speakers.get_mut(speaker_id).unwrap();
                 sp.lid_samples_since_check = 0;
                 let (voiced, det) = pool.detect_language(&sp.lid_buf);
-                if voiced >= LID_MIN_SPEECH_SAMPLES {
+                let short_turn_ready = voiced >= LID_FLUSH_MIN_SPEECH_SAMPLES
+                    && sp.lid_buf.len() >= (SAMPLE_RATE as usize * 2);
+                if voiced >= LID_MIN_SPEECH_SAMPLES || short_turn_ready {
                     let (lang, conf) = match det {
                         Some((l, p)) if p >= LID_MIN_CONFIDENCE => (l, p),
                         Some((_, p)) => (pool.default_lang().to_string(), p),
