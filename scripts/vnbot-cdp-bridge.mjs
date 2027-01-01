@@ -1,20 +1,195 @@
 #!/usr/bin/env node
 /**
  * Zero-Dependency CDP Audio Bridge for Google Meet / Zoom / Teams (bypasses Meet CSP 100%!).
- *
- * Connects to the running Chromium DevTools Protocol (CDP) on Máy bot / Linux / Windows,
- * binds `window.__tinyasrSendPcm` via `Runtime.addBinding`, injects `meet_webrtc_hook.js`,
- * and forwards decoded PCM16 audio directly to `ws://127.0.0.1:8787/ws/audio`.
+ * Works on ANY Node.js version (v16, v18, v20, v22+) — uses only built-in `node:net`, `node:http`, `node:crypto`.
  *
  * Usage:
  *   node scripts/vnbot-cdp-bridge.mjs [--cdp http://127.0.0.1:9222] [--server ws://127.0.0.1:8787] [--room default] [--lang auto-turn]
  */
+import crypto from "node:crypto";
+import EventEmitter from "node:events";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_PATH = path.resolve(__dirname, "../plugins/browser_bot/meet_webrtc_hook.js");
+
+function httpGetJson(urlStr, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(urlStr, { timeout: timeoutMs }, (res) => {
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+  });
+}
+
+/** Pure RFC 6455 WebSocket client using only `node:net` + `node:crypto` (no global WebSocket needed). */
+class MiniWebSocket extends EventEmitter {
+  constructor(urlStr) {
+    super();
+    this.readyState = 0; // 0=CONNECTING, 1=OPEN, 3=CLOSED
+    const u = new URL(urlStr);
+    const host = u.hostname || "127.0.0.1";
+    const port = Number(u.port) || 80;
+    const reqPath = `${u.pathname}${u.search}`;
+    const key = crypto.randomBytes(16).toString("base64");
+
+    this._buf = Buffer.alloc(0);
+    this._upgraded = false;
+    this._fragOpcode = 0;
+    this._fragChunks = [];
+
+    this.sock = net.createConnection({ host, port }, () => {
+      const req =
+        `GET ${reqPath} HTTP/1.1\r\n` +
+        `Host: ${host}:${port}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`;
+      this.sock.write(req);
+    });
+    this.sock.setNoDelay(true);
+    this.sock.on("data", (chunk) => this._onData(chunk));
+    this.sock.on("error", (err) => this.emit("error", err));
+    this.sock.on("close", () => {
+      this.readyState = 3;
+      this.emit("close");
+    });
+  }
+
+  _onData(chunk) {
+    this._buf = Buffer.concat([this._buf, chunk]);
+    if (!this._upgraded) {
+      const idx = this._buf.indexOf("\r\n\r\n");
+      if (idx === -1) return;
+      const hdr = this._buf.subarray(0, idx).toString("utf8");
+      this._buf = this._buf.subarray(idx + 4);
+      if (!hdr.startsWith("HTTP/1.1 101")) {
+        this.emit("error", new Error(`WS handshake failed: ${hdr.split("\r\n")[0]}`));
+        this.close();
+        return;
+      }
+      this._upgraded = true;
+      this.readyState = 1;
+      this.emit("open");
+    }
+    this._drainFrames();
+  }
+
+  _drainFrames() {
+    while (this._buf.length >= 2) {
+      const b0 = this._buf[0];
+      const b1 = this._buf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (this._buf.length < 4) return;
+        len = this._buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (this._buf.length < 10) return;
+        len = Number(this._buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (this._buf.length < off + maskLen + len) return;
+      let payload = this._buf.subarray(off + maskLen, off + maskLen + len);
+      if (masked) {
+        const mask = this._buf.subarray(off, off + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      }
+      this._buf = this._buf.subarray(off + maskLen + len);
+
+      if (opcode === 0x8) {
+        this.close();
+        return;
+      } else if (opcode === 0x9) {
+        this._sendFrame(0xa, payload); // pong
+      } else if (opcode === 0xa) {
+        // ignore pong
+      } else if (opcode === 0x0) {
+        this._fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(this._fragChunks);
+          this._fragChunks = [];
+          this.emit("message", this._fragOpcode === 0x1 ? full.toString("utf8") : full);
+        }
+      } else if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          this.emit("message", opcode === 0x1 ? payload.toString("utf8") : payload);
+        } else {
+          this._fragOpcode = opcode;
+          this._fragChunks = [payload];
+        }
+      }
+    }
+  }
+
+  _sendFrame(opcode, buf) {
+    if (this.readyState !== 1) return;
+    const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    const mask = crypto.randomBytes(4);
+    const n = payload.length;
+    let hdr;
+    if (n < 126) {
+      hdr = Buffer.alloc(6);
+      hdr[0] = 0x80 | opcode;
+      hdr[1] = 0x80 | n;
+      mask.copy(hdr, 2);
+    } else if (n < 65536) {
+      hdr = Buffer.alloc(8);
+      hdr[0] = 0x80 | opcode;
+      hdr[1] = 0x80 | 126;
+      hdr.writeUInt16BE(n, 2);
+      mask.copy(hdr, 4);
+    } else {
+      hdr = Buffer.alloc(14);
+      hdr[0] = 0x80 | opcode;
+      hdr[1] = 0x80 | 127;
+      hdr.writeBigUInt64BE(BigInt(n), 2);
+      mask.copy(hdr, 10);
+    }
+    const masked = Buffer.allocUnsafe(n);
+    for (let i = 0; i < n; i++) masked[i] = payload[i] ^ mask[i & 3];
+    this.sock.write(Buffer.concat([hdr, masked]));
+  }
+
+  sendText(str) {
+    this._sendFrame(0x1, Buffer.from(str, "utf8"));
+  }
+
+  sendBinary(buf) {
+    this._sendFrame(0x2, buf);
+  }
+
+  close() {
+    this.readyState = 3;
+    try {
+      this.sock.destroy();
+    } catch {}
+  }
+}
 
 function parseArgs() {
   const out = {
@@ -38,7 +213,6 @@ function parseArgs() {
 async function discoverCdpUrl(explicitUrl) {
   if (explicitUrl) return explicitUrl.replace(/\/+$/, "");
   const ports = new Set([9222, 9223, 9224, 9229]);
-  // On Linux, also inspect running Chromium processes for --remote-debugging-port=XXXX
   try {
     for (const pid of fs.readdirSync("/proc")) {
       if (!/^\d+$/.test(pid)) continue;
@@ -51,8 +225,8 @@ async function discoverCdpUrl(explicitUrl) {
   } catch {}
   for (const p of ports) {
     try {
-      const r = await fetch(`http://127.0.0.1:${p}/json/list`, { signal: AbortSignal.timeout(1500) });
-      if (r.ok) return `http://127.0.0.1:${p}`;
+      await httpGetJson(`http://127.0.0.1:${p}/json/list`, 1500);
+      return `http://127.0.0.1:${p}`;
     } catch {}
   }
   throw new Error("Could not find Chromium CDP port (tried 9222, 9223, 9224 and /proc). Pass --cdp http://127.0.0.1:<PORT>.");
@@ -61,9 +235,9 @@ async function discoverCdpUrl(explicitUrl) {
 async function main() {
   const cfg = parseArgs();
   const cdpBase = await discoverCdpUrl(cfg.cdp);
-  console.log(`[cdp-bridge] Found Chromium CDP at ${cdpBase}`);
+  console.log(`[cdp-bridge] Found Chromium CDP at ${cdpBase} (Node ${process.version})`);
 
-  const targets = await (await fetch(`${cdpBase}/json/list`)).json();
+  const targets = await httpGetJson(`${cdpBase}/json/list`, 3000);
   const page =
     targets.find((t) => t.type === "page" && String(t.url || "").includes(cfg.match)) ||
     targets.find((t) => t.type === "page" && /meet\.google|zoom\.us|teams\.microsoft/i.test(String(t.url || "")));
@@ -73,22 +247,21 @@ async function main() {
   }
   console.log(`[cdp-bridge] Attaching to tab: ${page.title || page.url} (${page.url})`);
 
-  const cdpWs = new WebSocket(page.webSocketDebuggerUrl);
+  const cdpWs = new MiniWebSocket(page.webSocketDebuggerUrl);
   let nextId = 1;
   const sendCdp = (method, params = {}) => {
     const id = nextId++;
-    cdpWs.send(JSON.stringify({ id, method, params }));
+    cdpWs.sendText(JSON.stringify({ id, method, params }));
     return id;
   };
 
-  // One tinyasr-meeting WebSocket per speakerId
   const audioSockets = new Map();
   let forwardedFrames = 0;
 
   function getOrOpenAudioWs(meta) {
     const key = `${meta.room || cfg.room}::${meta.speaker}`;
     const existing = audioSockets.get(key);
-    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+    if (existing && (existing.readyState === 1 || existing.readyState === 0)) {
       return existing;
     }
     const qs = new URLSearchParams({
@@ -100,15 +273,14 @@ async function main() {
       channels: "1",
       format: "s16le",
     });
-    const ws = new WebSocket(`${cfg.server.replace(/\/+$/, "")}/ws/audio?${qs.toString()}`);
-    ws.binaryType = "arraybuffer";
+    const ws = new MiniWebSocket(`${cfg.server.replace(/\/+$/, "")}/ws/audio?${qs.toString()}`);
     ws._queue = [];
-    ws.addEventListener("open", () => {
+    ws.on("open", () => {
       console.log(`[cdp-bridge] Connected audio track ${meta.speaker} (${meta.rate}Hz) -> ${cfg.server}`);
-      for (const buf of ws._queue) ws.send(buf);
+      for (const buf of ws._queue) ws.sendBinary(buf);
       ws._queue = [];
     });
-    ws.addEventListener("error", (e) => console.error(`[cdp-bridge] tinyasr WS error:`, e.message || e));
+    ws.on("error", (e) => console.error(`[cdp-bridge] tinyasr WS error:`, e.message || e));
     audioSockets.set(key, ws);
     return ws;
   }
@@ -124,7 +296,7 @@ async function main() {
     ${hookSource}
   `;
 
-  cdpWs.addEventListener("open", () => {
+  cdpWs.on("open", () => {
     sendCdp("Runtime.enable");
     sendCdp("Page.enable");
     sendCdp("Runtime.addBinding", { name: "__tinyasrCdpSend" });
@@ -133,10 +305,10 @@ async function main() {
     console.log("[cdp-bridge] CSP-safe CDP audio bridge active! Listening for Meet audio frames...");
   });
 
-  cdpWs.addEventListener("message", (ev) => {
+  cdpWs.on("message", (raw) => {
     let msg;
     try {
-      msg = JSON.parse(String(ev.data));
+      msg = JSON.parse(String(raw));
     } catch {
       return;
     }
@@ -145,9 +317,9 @@ async function main() {
         const { meta, b64 } = JSON.parse(msg.params.payload);
         const pcm = Buffer.from(b64, "base64");
         const ws = getOrOpenAudioWs(meta);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(pcm);
-        } else if (ws.readyState === WebSocket.CONNECTING && ws._queue.length < 32) {
+        if (ws.readyState === 1) {
+          ws.sendBinary(pcm);
+        } else if (ws.readyState === 0 && ws._queue.length < 32) {
           ws._queue.push(pcm);
         }
         forwardedFrames++;
@@ -160,11 +332,13 @@ async function main() {
     }
   });
 
-  cdpWs.addEventListener("close", () => {
+  cdpWs.on("error", (err) => {
+    console.error("[cdp-bridge] CDP error:", err.message);
+  });
+
+  cdpWs.on("close", () => {
     console.log("[cdp-bridge] CDP connection closed.");
-    for (const ws of audioSockets.values()) {
-      try { ws.close(); } catch {}
-    }
+    for (const ws of audioSockets.values()) ws.close();
     process.exit(0);
   });
 }
