@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "agent-voice-van-ban",
+  "version": "0.3.0-beta.1",
+  "description": "Plugin chuyển giọng nói cuộc họp sang văn bản real-time (75+ ngôn ngữ, thuần Rust, tối ưu siêu ít token) cho VNBot qua MCP & OpenAI-compatible STT.",
+  "author": {
+    "name": "Rp0707",
+    "url": "https://github.com/Rp0707"
+  },
+  "homepage": "https://github.com/Rp0707/agent-voice-van-ban",
+  "repository": "https://github.com/Rp0707/agent-voice-van-ban",
+  "license": "Apache-2.0",
+  "keywords": [
+    "vnbot",
+    "voice",
+    "meeting",
+    "asr",
+    "vietnamese",
+    "rust",
+    "low-token",
+    "mcp"
+  ]
+}

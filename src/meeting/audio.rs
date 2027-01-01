@@ -310,6 +310,88 @@ impl StreamingResampler {
     }
 }
 
+/// Decodes a standard RIFF/WAVE buffer (PCM16, PCM24, PCM32, or IEEE Float32; any sample rate & channel count)
+/// directly to `16 kHz` mono `f32` in pure Rust with zero external dependencies.
+pub fn decode_wav_to_16k_mono_f32(wav: &[u8]) -> Result<Vec<f32>, &'static str> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file");
+    }
+    let mut pos = 12usize;
+    let mut audio_format: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(wav.len());
+        if id == b"fmt " && end - pos >= 16 {
+            audio_format = u16::from_le_bytes([wav[pos], wav[pos + 1]]);
+            channels = u16::from_le_bytes([wav[pos + 2], wav[pos + 3]]);
+            sample_rate = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]);
+            bits_per_sample = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): subformat tag at offset 24
+            if audio_format == 0xFFFE && end - pos >= 26 {
+                audio_format = u16::from_le_bytes([wav[pos + 24], wav[pos + 25]]);
+            }
+        } else if id == b"data" {
+            data_slice = Some(&wav[pos..end]);
+            break;
+        }
+        // Chunks are word-aligned (padded to even byte boundary)
+        pos = end + (size & 1);
+    }
+
+    let raw = data_slice.ok_or("WAV missing data chunk")?;
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV missing valid fmt chunk");
+    }
+    let ch = channels as usize;
+    let mono: Vec<f32> = match (audio_format, bits_per_sample) {
+        (1, 16) => decode_pcm_to_mono_f32(raw, PcmFormat::S16Le, channels),
+        (3, 32) => decode_pcm_to_mono_f32(raw, PcmFormat::F32Le, channels),
+        (1, 24) => {
+            let stride = 3 * ch;
+            let frames = raw.len() / stride;
+            let mut out = Vec::with_capacity(frames);
+            for f in 0..frames {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let o = f * stride + c * 3;
+                    let b0 = raw[o] as i32;
+                    let b1 = (raw[o + 1] as i32) << 8;
+                    let b2 = (raw[o + 2] as i8 as i32) << 16;
+                    sum += ((b0 | b1 | b2) as f32) / 8_388_608.0;
+                }
+                out.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            out
+        }
+        (1, 32) => {
+            let stride = 4 * ch;
+            let frames = raw.len() / stride;
+            let mut out = Vec::with_capacity(frames);
+            for f in 0..frames {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let o = f * stride + c * 4;
+                    let v = i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                    sum += (v as f32) / 2_147_483_648.0;
+                }
+                out.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            out
+        }
+        _ => return Err("unsupported WAV sample format (expected PCM16/24/32 or Float32)"),
+    };
+
+    let mut rs = StreamingResampler::new(sample_rate);
+    Ok(rs.process_mono_f32(&mono))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,12 +17,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tinyasr::DEFAULT_CONTEXT_SCORE;
 use tinyasr::meeting::{
-    MeetingContext, MeetingEvent, MeetingRoom, ModelPool, PcmFormat, json_escape,
+    CompactOptions, CompactResult, MeetingContext, MeetingEvent, MeetingRoom, ModelPool, PcmFormat,
+    decode_wav_to_16k_mono_f32, json_escape,
 };
 
 const READER_HTML: &str = include_str!("../../web/meeting_reader.html");
-const BETA_VERSION: &str = "0.2.0-beta.1";
-const BETA_LABEL: &str = "BẢN BETA MỚI (New Beta)";
+const BETA_VERSION: &str = "0.3.0-beta.1";
+const BETA_LABEL: &str = "BẢN BETA MỚI — VNBot & Low-Token Rust";
 const GITHUB_REPO_URL: &str = "https://github.com/Rp0707/agent-voice-van-ban";
 
 fn now_wall_ms() -> u64 {
@@ -74,6 +75,15 @@ enum EngineCmd {
         room: String,
         format: TranscriptFormat,
         limit: Option<usize>,
+        reply: Sender<String>,
+    },
+    GetCompactDelta {
+        room: String,
+        opts: CompactOptions,
+        reply: Sender<CompactResult>,
+    },
+    GetRoomStatus {
+        room: String,
         reply: Sender<String>,
     },
     ListRooms {
@@ -182,6 +192,32 @@ fn run_engine_actor(pool: &'static ModelPool, rx: Receiver<EngineCmd>, subs: Sub
                     TranscriptFormat::Srt => r.format_srt(),
                 };
                 let _ = reply.send(out);
+            }
+            EngineCmd::GetCompactDelta { room, opts, reply } => {
+                let rkey = ensure_room(&mut rooms, &room);
+                let r = rooms.get(&rkey).unwrap();
+                let res = r.format_compact(&opts);
+                let _ = reply.send(res);
+            }
+            EngineCmd::GetRoomStatus { room, reply } => {
+                let rkey = ensure_room(&mut rooms, &room);
+                let r = rooms.get(&rkey).unwrap();
+                let speakers = r.speaker_names();
+                let sp_str = if speakers.is_empty() {
+                    "none".to_string()
+                } else {
+                    speakers.join(",")
+                };
+                let status = format!(
+                    "room={} seq={} utterances={} speakers={} langs={} title={}",
+                    rkey,
+                    r.latest_seq(),
+                    r.utterance_count(),
+                    sp_str,
+                    pool.supported_langs().len(),
+                    if r.context().title.is_empty() { "-" } else { r.context().title.trim() }
+                );
+                let _ = reply.send(status);
             }
             EngineCmd::ListRooms { reply } => {
                 let mut o = String::from("{\"rooms\":[");
@@ -541,6 +577,327 @@ fn parse_context_json(body: &str) -> MeetingContext {
     }
 }
 
+fn json_get_u64(body: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = &body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
+fn json_get_bool(body: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = &body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extracts raw JSON-RPC `id` literal (number, quoted string, or `null`) to echo verbatim in responses.
+fn json_get_id_raw(body: &str) -> Option<String> {
+    let needle = "\"id\"";
+    let pos = body.find(needle)?;
+    let rest = &body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with('"') {
+        let mut out = String::from("\"");
+        let mut esc = false;
+        for ch in after[1..].chars() {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                return Some(out);
+            }
+        }
+        None
+    } else if after.starts_with("null") {
+        Some("null".into())
+    } else {
+        let num: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if num.is_empty() { None } else { Some(num) }
+    }
+}
+
+/// Splits a comma/semicolon-separated string into non-empty trimmed items.
+fn split_csv(s: &str) -> Vec<String> {
+    s.split(|c| c == ',' || c == ';')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Multipart/Form-Data Parser & Audio Upload Decoder (OpenAI STT)
+// ---------------------------------------------------------------------------
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("boundary=").or_else(|| trimmed.strip_prefix("BOUNDARY=")) {
+            let b = rest.trim().trim_matches('"');
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_form(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut parts = Vec::new();
+    let mut pos = match find_bytes(body, delim_bytes, 0) {
+        Some(i) => i + delim_bytes.len(),
+        None => return parts,
+    };
+
+    loop {
+        if pos + 2 <= body.len() && &body[pos..pos + 2] == b"--" {
+            break;
+        }
+        if pos + 2 <= body.len() && &body[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        } else if pos < body.len() && body[pos] == b'\n' {
+            pos += 1;
+        }
+        let header_end = match find_bytes(body, b"\r\n\r\n", pos) {
+            Some(i) => i,
+            None => break,
+        };
+        let header_str = String::from_utf8_lossy(&body[pos..header_end]);
+        let data_start = header_end + 4;
+        let next_delim = match find_bytes(body, delim_bytes, data_start) {
+            Some(i) => i,
+            None => break,
+        };
+        let mut data_end = next_delim;
+        if data_end >= 2 && &body[data_end - 2..data_end] == b"\r\n" {
+            data_end -= 2;
+        } else if data_end >= 1 && body[data_end - 1] == b'\n' {
+            data_end -= 1;
+        }
+
+        let mut name = String::new();
+        let mut filename = None;
+        for line in header_str.lines() {
+            if line.to_ascii_lowercase().starts_with("content-disposition:") {
+                for seg in line.split(';') {
+                    let s = seg.trim();
+                    if let Some(v) = s.strip_prefix("name=") {
+                        name = v.trim().trim_matches('"').to_string();
+                    } else if let Some(v) = s.strip_prefix("filename=") {
+                        filename = Some(v.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            parts.push(MultipartPart {
+                name,
+                filename,
+                data: body[data_start..data_end].to_vec(),
+            });
+        }
+        pos = next_delim + delim_bytes.len();
+    }
+    parts
+}
+
+/// Decodes uploaded audio bytes into `16 kHz` mono `f32`:
+/// 1. Pure-Rust RIFF/WAVE decoder (zero subprocesses, instant for VNBot's 16kHz PCM16 WAVs).
+/// 2. Optional `ffmpeg` fallback for compressed containers (`webm`, `ogg`, `mp3`, `m4a`, `flac`).
+fn decode_audio_upload_to_16k(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_to_16k_mono_f32(bytes).map_err(|e| e.to_string());
+    }
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            "Audio is not WAV and `ffmpeg` is not installed. Upload PCM WAV (16kHz/48kHz) or install ffmpeg.".to_string()
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ffmpeg decode error: {}", err.trim()));
+    }
+    Ok(tinyasr::meeting::decode_pcm_to_mono_f32(
+        &out.stdout,
+        PcmFormat::S16Le,
+        1,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Zero-Dependency MCP Server (Streamable HTTP JSON-RPC 2.0)
+// Ultra-compact tool schemas & responses designed for minimum agent token burn
+// ---------------------------------------------------------------------------
+
+const MCP_TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"meeting_delta","description":"Get ONLY new compact meeting lines since since_seq cursor. Minimal tokens.","inputSchema":{"type":"object","properties":{"room":{"type":"string"},"since_seq":{"type":"integer"},"max_tokens":{"type":"integer"},"watch":{"type":"string","description":"Comma keywords filter"},"include_partial":{"type":"boolean"}}}},{"name":"meeting_context","description":"Set meeting title, agenda, hotwords to improve ASR accuracy.","inputSchema":{"type":"object","properties":{"room":{"type":"string"},"title":{"type":"string"},"agenda":{"type":"string"},"hotwords":{"type":"array","items":{"type":"string"}}}}},{"name":"meeting_summary_input","description":"Get compacted full meeting transcript fitted within max_tokens budget.","inputSchema":{"type":"object","properties":{"room":{"type":"string"},"max_tokens":{"type":"integer"},"speakers":{"type":"string","description":"Comma speaker filter"}}}},{"name":"meeting_status","description":"Get 1-line meeting status (seq, speakers, language count).","inputSchema":{"type":"object","properties":{"room":{"type":"string"}}}}]}"#;
+
+fn mcp_text_result(id_raw: &str, text: &str, is_error: bool) -> String {
+    let mut o = String::with_capacity(text.len() + 96);
+    o.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    o.push_str(id_raw);
+    o.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    json_escape(text, &mut o);
+    o.push_str("}]");
+    if is_error {
+        o.push_str(",\"isError\":true");
+    }
+    o.push_str("}}");
+    o
+}
+
+fn handle_mcp_rpc(body: &str, engine_tx: &Sender<EngineCmd>) -> Option<String> {
+    let method = json_get_str(body, "method").unwrap_or_default();
+    let id_raw = json_get_id_raw(body);
+
+    // JSON-RPC notifications have no `id` and expect 202 Accepted with empty body.
+    if id_raw.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id_raw.unwrap();
+
+    match method.as_str() {
+        "initialize" => Some(format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"agent-voice-van-ban\",\"version\":\"{BETA_VERSION}\"}}}}}}"
+        )),
+        "ping" => Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")),
+        "tools/list" => Some(format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{MCP_TOOLS_LIST_JSON}}}"
+        )),
+        "tools/call" => {
+            let tool = json_get_str(body, "name").unwrap_or_default();
+            let args_slice = body
+                .find("\"arguments\"")
+                .map(|i| &body[i..])
+                .unwrap_or(body);
+            let room = json_get_str(args_slice, "room").unwrap_or_else(|| "default".into());
+
+            match tool.as_str() {
+                "meeting_delta" => {
+                    let opts = CompactOptions {
+                        since_seq: json_get_u64(args_slice, "since_seq").unwrap_or(0),
+                        max_tokens: json_get_u64(args_slice, "max_tokens").unwrap_or(280) as usize,
+                        include_partial: json_get_bool(args_slice, "include_partial").unwrap_or(false),
+                        watch_keywords: json_get_str(args_slice, "watch")
+                            .map(|s| split_csv(&s))
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    if engine_tx.send(EngineCmd::GetCompactDelta { room, opts, reply: tx }).is_ok() {
+                        if let Ok(res) = rx.recv() {
+                            return Some(mcp_text_result(&id, &res.to_mcp_text(), false));
+                        }
+                    }
+                    Some(mcp_text_result(&id, "Engine offline", true))
+                }
+                "meeting_summary_input" => {
+                    let opts = CompactOptions {
+                        since_seq: 0,
+                        max_tokens: json_get_u64(args_slice, "max_tokens").unwrap_or(800) as usize,
+                        include_partial: false,
+                        speakers: json_get_str(args_slice, "speakers")
+                            .map(|s| split_csv(&s))
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    if engine_tx.send(EngineCmd::GetCompactDelta { room, opts, reply: tx }).is_ok() {
+                        if let Ok(res) = rx.recv() {
+                            return Some(mcp_text_result(&id, &res.to_mcp_text(), false));
+                        }
+                    }
+                    Some(mcp_text_result(&id, "Engine offline", true))
+                }
+                "meeting_context" => {
+                    let mut ctx = parse_context_json(args_slice);
+                    if ctx.hotwords.is_empty() {
+                        if let Some(hw_csv) = json_get_str(args_slice, "hotwords") {
+                            ctx.hotwords = split_csv(&hw_csv);
+                        }
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    if engine_tx.send(EngineCmd::UpdateContext { room: room.clone(), ctx, reply: tx }).is_ok() {
+                        if rx.recv().is_ok() {
+                            return Some(mcp_text_result(&id, &format!("ok room={room}"), false));
+                        }
+                    }
+                    Some(mcp_text_result(&id, "Engine offline", true))
+                }
+                "meeting_status" => {
+                    let (tx, rx) = mpsc::channel();
+                    if engine_tx.send(EngineCmd::GetRoomStatus { room, reply: tx }).is_ok() {
+                        if let Ok(status) = rx.recv() {
+                            return Some(mcp_text_result(&id, &status, false));
+                        }
+                    }
+                    Some(mcp_text_result(&id, "Engine offline", true))
+                }
+                _ => Some(mcp_text_result(&id, &format!("Unknown tool: {tool}"), true)),
+            }
+        }
+        _ => Some(format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP & WebSocket Connection Handlers
 // ---------------------------------------------------------------------------
@@ -557,7 +914,7 @@ fn send_http(
     body: &[u8],
 ) -> std::io::Result<()> {
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes())?;
@@ -568,6 +925,7 @@ fn send_http(
 fn handle_client(
     mut raw_stream: TcpStream,
     engine_tx: Sender<EngineCmd>,
+    pool: &'static ModelPool,
     subs: SubscriberList,
     meta: Arc<ServerMeta>,
 ) {
@@ -646,7 +1004,7 @@ fn handle_client(
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
-        .min(4 * 1024 * 1024);
+        .min(25 * 1024 * 1024);
     let mut body = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
         return;
@@ -713,6 +1071,183 @@ fn handle_client(
                 }
             }
             let _ = send_http(&mut raw_stream, "500 Internal Server Error", "text/plain", b"Engine offline");
+        }
+        ("GET", "/api/agent/delta") => {
+            let room = query.get("room").cloned().unwrap_or_else(|| "default".into());
+            let opts = CompactOptions {
+                since_seq: query.get("since_seq").and_then(|s| s.parse().ok()).unwrap_or(0),
+                max_tokens: query.get("max_tokens").and_then(|s| s.parse().ok()).unwrap_or(320),
+                merge_gap_ms: query.get("merge_gap_ms").and_then(|s| s.parse().ok()).unwrap_or(15_000),
+                drop_fillers: query.get("drop_fillers").map_or(true, |v| v != "0" && v != "false"),
+                dedup: query.get("dedup").map_or(true, |v| v != "0" && v != "false"),
+                include_timestamps: query.get("timestamps").map_or(true, |v| v != "0" && v != "false"),
+                include_partial: query.get("include_partial").is_some_and(|v| v == "1" || v == "true"),
+                watch_keywords: query.get("watch").map(|s| split_csv(s)).unwrap_or_default(),
+                speakers: query.get("speakers").map(|s| split_csv(s)).unwrap_or_default(),
+            };
+            let fmt = query.get("format").map_or("json", |s| s.as_str());
+            let (tx, rx) = mpsc::channel();
+            if engine_tx.send(EngineCmd::GetCompactDelta { room, opts, reply: tx }).is_ok() {
+                if let Ok(res) = rx.recv() {
+                    if fmt == "text" || fmt == "plain" || fmt == "mcp" {
+                        let out = res.to_mcp_text();
+                        let _ = send_http(&mut raw_stream, "200 OK", "text/plain; charset=utf-8", out.as_bytes());
+                    } else {
+                        let out = res.to_json();
+                        let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
+                    }
+                    return;
+                }
+            }
+            let _ = send_http(&mut raw_stream, "500 Internal Server Error", "text/plain", b"Engine offline");
+        }
+        ("POST", "/mcp") => {
+            let body_str = String::from_utf8_lossy(&body);
+            match handle_mcp_rpc(&body_str, &engine_tx) {
+                Some(resp) => {
+                    let _ = send_http(
+                        &mut raw_stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        resp.as_bytes(),
+                    );
+                }
+                None => {
+                    let _ = send_http(&mut raw_stream, "202 Accepted", "application/json; charset=utf-8", b"");
+                }
+            }
+        }
+        ("GET", "/mcp") => {
+            let info = format!(
+                "{{\"name\":\"agent-voice-van-ban\",\"version\":\"{BETA_VERSION}\",\"transport\":\"streamable-http\",\"tools\":[\"meeting_delta\",\"meeting_context\",\"meeting_summary_input\",\"meeting_status\"]}}"
+            );
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", info.as_bytes());
+        }
+        ("DELETE", "/mcp") => {
+            let _ = send_http(&mut raw_stream, "200 OK", "application/json; charset=utf-8", b"{\"ok\":true}");
+        }
+        ("GET", "/v1/models") | ("GET", "/models") => {
+            let models_json = r#"{"object":"list","data":[{"id":"whisper-1","object":"model","owned_by":"agent-voice-van-ban"},{"id":"tinyasr-auto","object":"model","owned_by":"agent-voice-van-ban"},{"id":"tinyasr-vi","object":"model","owned_by":"agent-voice-van-ban"},{"id":"tinyasr-en","object":"model","owned_by":"agent-voice-van-ban"}]}"#;
+            let _ = send_http(
+                &mut raw_stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                models_json.as_bytes(),
+            );
+        }
+        ("POST", "/v1/audio/transcriptions") | ("POST", "/audio/transcriptions") => {
+            let ctype = headers.get("content-type").map_or("", |s| s.as_str());
+            let mut audio_bytes: Option<Vec<u8>> = None;
+            let mut lang: Option<String> = query.get("language").cloned();
+            let mut prompt: Option<String> = query.get("prompt").cloned();
+            let mut response_format = query
+                .get("response_format")
+                .cloned()
+                .unwrap_or_else(|| "json".into());
+
+            if let Some(boundary) = extract_boundary(ctype) {
+                for p in parse_multipart_form(&body, &boundary) {
+                    match p.name.as_str() {
+                        "file" => audio_bytes = Some(p.data),
+                        "language" => {
+                            let v = String::from_utf8_lossy(&p.data).trim().to_string();
+                            if !v.is_empty() {
+                                lang = Some(v);
+                            }
+                        }
+                        "prompt" => {
+                            let v = String::from_utf8_lossy(&p.data).trim().to_string();
+                            if !v.is_empty() {
+                                prompt = Some(v);
+                            }
+                        }
+                        "response_format" => {
+                            let v = String::from_utf8_lossy(&p.data).trim().to_string();
+                            if !v.is_empty() {
+                                response_format = v;
+                            }
+                        }
+                        "model" => {
+                            let m = String::from_utf8_lossy(&p.data).trim().to_ascii_lowercase();
+                            if lang.is_none() {
+                                if let Some(code) = m.strip_prefix("tinyasr-") {
+                                    if code != "auto" {
+                                        lang = Some(code.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if !body.is_empty() {
+                // Also accept raw WAV body directly for minimal-overhead local scripts
+                audio_bytes = Some(body);
+            }
+
+            let Some(raw_audio) = audio_bytes else {
+                let _ = send_http(
+                    &mut raw_stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":{"message":"Missing audio 'file' field in multipart/form-data"}}"#,
+                );
+                return;
+            };
+
+            let samples = match decode_audio_upload_to_16k(&raw_audio) {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut err = String::from("{\"error\":{\"message\":");
+                    json_escape(&e, &mut err);
+                    err.push_str("}}");
+                    let _ = send_http(
+                        &mut raw_stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        err.as_bytes(),
+                    );
+                    return;
+                }
+            };
+
+            match pool.transcribe_16k(&samples, lang.as_deref(), prompt.as_deref()) {
+                Ok((text, detected_lang)) => {
+                    if response_format == "text" {
+                        let _ = send_http(
+                            &mut raw_stream,
+                            "200 OK",
+                            "text/plain; charset=utf-8",
+                            text.as_bytes(),
+                        );
+                    } else {
+                        let mut out = String::from("{\"text\":");
+                        json_escape(&text, &mut out);
+                        if response_format == "verbose_json" {
+                            out.push_str(",\"language\":");
+                            json_escape(&detected_lang, &mut out);
+                        }
+                        out.push('}');
+                        let _ = send_http(
+                            &mut raw_stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            out.as_bytes(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let mut err = String::from("{\"error\":{\"message\":");
+                    json_escape(&e, &mut err);
+                    err.push_str("}}");
+                    let _ = send_http(
+                        &mut raw_stream,
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        err.as_bytes(),
+                    );
+                }
+            }
         }
         ("POST", "/api/context") => {
             let room = query.get("room").cloned().unwrap_or_else(|| "default".into());
@@ -1189,16 +1724,18 @@ fn main() {
 
     eprintln!("[tinyasr-meeting] Listening on http://{bind_addr}");
     eprintln!("  • Live Reader UI:   http://{bind_addr}/");
+    eprintln!("  • VNBot MCP Server: http://{bind_addr}/mcp  (Streamable HTTP — ultra-low-token tools)");
+    eprintln!("  • VNBot OpenAI STT: http://{bind_addr}/v1/audio/transcriptions  (GET /v1/models)");
+    eprintln!("  • Agent Delta REST: http://{bind_addr}/api/agent/delta?room=default&since_seq=0&max_tokens=300");
     eprintln!("  • Audio WebSocket:  ws://{bind_addr}/ws/audio?room=default&speaker=bot&lang=auto-turn&rate=48000&format=s16le");
     eprintln!("  • Events WebSocket: ws://{bind_addr}/ws/events?room=default");
-    eprintln!("  • Transcript REST:  http://{bind_addr}/api/transcript?room=default&format=llm");
 
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
             let tx = engine_tx.clone();
             let s = Arc::clone(&subs);
             let m = Arc::clone(&meta);
-            thread::spawn(move || handle_client(stream, tx, s, m));
+            thread::spawn(move || handle_client(stream, tx, leaked_pool, s, m));
         }
     }
 }
@@ -1226,5 +1763,49 @@ mod tests {
         );
         assert_eq!(ctx.title, "Họp Kiến Trúc");
         assert_eq!(ctx.hotwords, vec!["TinyASR", "Kubernetes"]);
+    }
+
+    #[test]
+    fn parses_multipart_audio_upload() {
+        let ct = "multipart/form-data; boundary=----VNBotTest123";
+        let b = extract_boundary(ct).unwrap();
+        assert_eq!(b, "----VNBotTest123");
+        let payload = b"------VNBotTest123\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n------VNBotTest123\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nvi\r\n------VNBotTest123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n------VNBotTest123--\r\n";
+        let parts = parse_multipart_form(payload, &b);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].name, "model");
+        assert_eq!(parts[0].data, b"whisper-1");
+        assert_eq!(parts[2].name, "file");
+        assert_eq!(parts[2].filename.as_deref(), Some("clip.wav"));
+        assert_eq!(parts[2].data, b"RIFFDATA");
+    }
+
+    #[test]
+    fn mcp_initialize_and_tools_list_compact() {
+        let (tx, _rx) = mpsc::channel::<EngineCmd>();
+        let init = handle_mcp_rpc(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            &tx,
+        )
+        .unwrap();
+        assert!(init.contains("\"protocolVersion\""));
+        assert!(init.contains("\"agent-voice-van-ban\""));
+
+        let list = handle_mcp_rpc(
+            r#"{"jsonrpc":"2.0","id":"t2","method":"tools/list"}"#,
+            &tx,
+        )
+        .unwrap();
+        assert!(list.contains("meeting_delta"));
+        assert!(list.contains("meeting_context"));
+        assert!(list.contains("meeting_summary_input"));
+        assert!(list.contains("meeting_status"));
+        // Verify tool definitions stay ultra-compact (<1.2 KB total -> minimal per-turn token overhead!)
+        assert!(list.len() < 1200, "MCP tools/list too verbose: {} bytes", list.len());
+
+        // Notifications return None (HTTP 202 Accepted)
+        assert!(
+            handle_mcp_rpc(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &tx).is_none()
+        );
     }
 }

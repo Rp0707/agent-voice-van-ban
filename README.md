@@ -1,78 +1,69 @@
-# Agent Voice Văn Bản (`agent-voice-van-ban`) — 🚧 BẢN BETA MỚI (`v0.2.0-beta.1`)
+# Agent Voice Văn Bản (`agent-voice-van-ban`) — 🚧 BẢN BETA MỚI (`v0.3.0-beta.1` • Tối ưu cho VNBot & Siêu Ít Token)
 
 > [!NOTE]
-> Đây là **Bản Beta Mới (`v0.2.0-beta.1`)** của dự án **Agent Voice Văn Bản** phát triển bởi **[@Rp0707](https://github.com/Rp0707)** — mở tự do, tải về chạy trực tiếp không cần kích hoạt.
+> **Bản Beta Mới (`v0.3.0-beta.1`)** của **Agent Voice Văn Bản** ([@Rp0707](https://github.com/Rp0707)) — thiết kế **chuẩn tương thích trực tiếp với [VNBot](https://github.com/aikingcorp-spec/VNBot)** và tối ưu **giảm 60–90% token** cho AI Agent hoàn toàn bằng **Rust thuần**.
 
-**Plugin chuyển giọng nói cuộc họp sang văn bản Real-Time (Song ngữ Việt – Anh & 75+ ngôn ngữ) cho AI Agent Bot kèm màn hình Đọc Cuộc Họp Trực Tiếp (Live Meeting Reader).**
+**Plugin chuyển giọng nói cuộc họp sang văn bản Real-Time (Song ngữ Việt – Anh & 75+ ngôn ngữ) cho VNBot & AI Agent Bot kèm màn hình Đọc Cuộc Họp Trực Tiếp (Live Meeting Reader).**
 
 Được phát triển custom trên nền engine on-device siêu nhẹ [`dkaraush/tinyasr`](ORIGINAL_TINYASR_README.md) (INT4 Zipformer/Zapformer + Silero VAD + TinyLID, **zero external dependencies**, chạy trực tiếp trên CPU nhanh gấp ~50×–155× thời gian thực, không gửi âm thanh ra cloud bên thứ ba).
 
 ---
 
-## Kiến trúc Hệ thống
+## Tích hợp Trực Tiếp vào VNBot (3 Cách Cắm Là Chạy)
 
-```mermaid
-flowchart LR
-    subgraph Sources["Nguồn Âm Thanh Cuộc Họp"]
-        WebRTC["Playwright / Puppeteer Bot\n(Google Meet / Zoom / Teams)"]
-        BotSDK["Python / Node.js Agent Bot\n(LiveKit / Discord / Pipecat)"]
-        BrowserTab["Trình duyệt (Bắt âm thanh Tab Họp / Mic)"]
-    end
+### Cách 1: Cài Plugin VNBot (MCP Streamable HTTP — Siêu Ít Token)
+Trong **VNBot → Tích hợp → Cài Plugin**, dán trực tiếp đường dẫn subfolder plugin nhẹ (<20 KB):
+```text
+https://github.com/Rp0707/agent-voice-van-ban/tree/feat/meeting-plugin/vnbot-plugin
+```
+VNBot sẽ tự nhận:
+- **MCP Server (`http://127.0.0.1:8787/mcp`)** chạy bằng Rust thuần (`meeting_delta`, `meeting_context`, `meeting_summary_input`, `meeting_status`).
+- **Agent Skill (`meeting-voice`)** hướng dẫn bot luôn dùng con trỏ `since_seq` + `watch` để tiết kiệm tối đa token.
 
-    subgraph Server["tinyasr-meeting Server (Rust - Zero Dependencies)"]
-        WS["WebSocket & REST Gateway\n/ws/audio | /ws/events | /api/context"]
-        Resampler["Streaming Resampler\n48k/44.1k/24k s16le/stereo -> 16k mono f32"]
-        AutoLID["Zero-Drop Auto-LID (tinylid)\nTự động phát hiện 75+ ngôn ngữ không mất chữ đầu"]
-        Room["Multi-Speaker MeetingRoom\nĐồng bộ giờ họp [MM:SS] + Context Biasing"]
-        Models["Smart Multi-Language ModelPool\n38 model INT4 (Việt, Anh, Nhật, Hàn, Trung...)"]
-    end
+### Cách 2: Dùng làm STT Cục Bộ cho "Ghi âm cuộc họp trực tiếp" & Giọng nói VNBot (Thay Whisper Cloud / Recall.ai)
+Server tích hợp sẵn chuẩn **OpenAI-Compatible STT** (`POST /v1/audio/transcriptions` + `GET /v1/models`) giải mã WAV trực tiếp bằng Rust thuần:
+- Vào **VNBot → Cài đặt → Giọng nói → OpenAI-Compatible**
+- **STT Base URL**: `http://127.0.0.1:8787/v1`
+- **STT Model**: `tinyasr-auto` (tự nhận 75+ ngôn ngữ) hoặc `tinyasr-vi` / `whisper-1`
 
-    subgraph Outputs["Đầu Ra Thời Gian Thực"]
-        Reader["Live Meeting Reader UI (GET /)\nPhụ đề đang nói <320ms + Tô sáng từ khóa"]
-        LLM["AI Agent Bot LLM\nSự kiện turn_end + <meeting_live_context>"]
-    end
+### Cách 3: Chạy Ngay Trên Máy Bot VNBot (Không Cần Cài Rust / `cargo`)
+Máy bot Linux của VNBot không cài sẵn `cargo`? Chỉ cần chạy:
+```bash
+# Tự dùng binary dựng sẵn (hoặc tải bản release Linux) — không cần Rust/cargo:
+./scripts/vnbot-start.sh
 
-    WebRTC -->|"PCM 48kHz s16le"| WS
-    BotSDK -->|"PCM Frames"| WS
-    BrowserTab -->|"WebAudio PCM"| WS
-    WS --> Resampler --> Room --> AutoLID --> Models
-    Models -->|"Partial (<320ms) & Commit + EOU"| Room
-    Room --> Reader
-    Room --> LLM
+# Bắt trực tiếp âm thanh Google Meet / Zoom / Teams đang mở trong trình duyệt máy bot:
+./scripts/vnbot-meet-capture.sh --room default --lang auto-turn
 ```
 
 ---
 
-## Tính năng Custom Nổi Bật (Bản Beta Mới `v0.2.0-beta.1`)
+## Cơ Chế Tiết Kiệm Token Tối Đa Bằng Rust (`src/meeting/compact.rs`)
 
-1. **Chuẩn Âm Thanh Phòng Họp (Multi-Rate & Stereo Resampler)**: Tự động nhận luồng PCM `48 kHz`, `44.1 kHz`, `32 kHz`, `24 kHz`, `16 kHz`, `8 kHz` (`s16le` hoặc `f32le`, mono/stereo) từ WebRTC / LiveKit / Discord / Zoom và lọc chống răng cưa về `16 kHz mono f32`.
-2. **Đa Người Nói (Multi-Speaker Room)**: Tách luồng nhận dạng cho từng thành viên trong cuộc họp trên cùng một `ModelPool` dùng chung trong RAM, tự gắn tên người nói và mốc thời gian `[MM:SS]`.
-3. **Đa Ngôn Ngữ Tự Động Không Mất Chữ Đầu (`lang=auto-turn`)**: Kết hợp Silero VAD + `tinylid` và bộ đệm phát lại (Replay Buffer) để tự động nhận diện từng câu nói thuộc ngôn ngữ nào trong 75+ ngôn ngữ mà không bị nuốt từ đầu câu.
-4. **Bơm Từ Khóa & Thuật Ngữ Cuộc Họp (Dynamic Context Biasing)**: Đẩy tiêu đề cuộc họp, agenda, tên thành viên và từ khóa chuyên ngành vào đồ thị Aho-Corasick BPE để nhận diện chuẩn tên riêng/thuật ngữ kỹ thuật.
-5. **Màn Hình Live Meeting Reader (`http://127.0.0.1:8787/`)**:
-   - Xem chữ đang nói tức thì (`<320ms`) và lịch sử câu đã chốt có dấu câu, viết hoa đầy đủ.
-   - Đánh dấu nổi bật (highlight) từ khóa hoặc tên của bạn khi có người nhắc tới trong cuộc họp.
-   - Nút **Bắt Âm Thanh Tab Họp / Mic** để đọc trực tiếp tab Google Meet / Zoom / Teams ngay trên trình duyệt.
-   - Xuất biên bản `.md`, phụ đề `.srt`, hoặc khối `<meeting_live_context>` cho LLM.
+| Kỹ thuật tối ưu (chạy thuần Rust, 0 gọi LLM) | Mức giảm token |
+|---|---|
+| **Con trỏ tăng dần (`since_seq`)** — `GET /api/agent/delta` & MCP `meeting_delta`: chỉ trả câu *mới* kể từ lần đọc trước; không có tiếng nói mới chỉ tốn ~5 token (`cursor=N (no new speech)`). | **70–95%** |
+| **Gộp lượt cùng người nói (`merge_gap_ms`)** — gộp các câu liên tiếp trong 15s thành 1 dòng `[MM:SS] Tên: ...`, bỏ trùng lặp tiêu đề/JSON keys. | **50–70%** |
+| **Lọc từ đệm & câu trùng (`drop_fillers`, `dedup`)** — tự loại `ừm`, `ờ`, `à`, `uh`, `hmm` đứng riêng lẻ. | **10–25%** |
+| **Bộ lọc từ khóa (`watch=VNBot,deadline`)** — chỉ đánh thức agent khi có người nhắc từ khóa (+1 câu ngữ cảnh trước đó). | **90%+** |
+| **Khóa trần token cứng (`max_tokens`)** — ước lượng token chuẩn UTF-8/Tiếng Việt bằng Rust, không bao giờ tràn context window. | **Đảm bảo 100%** |
 
 ---
 
 ## 1. Cài đặt & Chạy Nhanh (Đầy đủ 75+ Ngôn ngữ trong `models/`)
 
-Repo đã đi kèm **đầy đủ toàn bộ 38 model lượng tử hóa INT4 gốc** trong thư mục `models/` (bao phủ **75+ ngôn ngữ & hệ chữ viết**: Tiếng Việt `vi`, Anh `en`, Trung Giản thể/Phồn thể `zh`, Quảng Đông `yue`, Nhật `ja`, Hàn `ko`, Pháp–Đức `fr-de`, Nga–Ukraina `en-ru-uk`, Tây Ban Nha–Ý–Bồ Đào Nha `en-es-it-pt`, Thái–Lào `th-lo`, Khmer `en-km`, Indonesia–Mã Lai `id-ms`, Ả Rập `ar`, Hindi–Urdu `hi-mr-ur`, v.v.) cùng **Silero VAD**, **TinyLID** và **TinyPar**.
+Repo đã đi kèm **đầy đủ toàn bộ 38 model lượng tử hóa INT4 gốc** trong thư mục `models/` (bao phủ **75+ ngôn ngữ & hệ chữ viết**: Tiếng Việt `vi`, Anh `en`, Trung `zh`, Quảng Đông `yue`, Nhật `ja`, Hàn `ko`, Pháp–Đức `fr-de`, Nga–Ukraina `en-ru-uk`, Tây Ban Nha–Ý–Bồ Đào Nha `en-es-it-pt`, Thái–Lào `th-lo`, Khmer `en-km`, Indonesia–Mã Lai `id-ms`, Ả Rập `ar`, Hindi–Urdu `hi-mr-ur`, v.v.) cùng **Silero VAD**, **TinyLID** và **TinyPar**.
 
 ```bash
 git clone https://github.com/Rp0707/agent-voice-van-ban.git
 cd agent-voice-van-ban
 
-cargo build --release --bin tinyasr-meeting
+# Cách nhanh nhất (tự tải binary dựng sẵn nếu máy không có cargo, hoặc tự build nếu có cargo):
+./scripts/vnbot-start.sh
 
-# Chạy mặc định (tự động nhận diện & nạp on-demand toàn bộ 75+ ngôn ngữ trong models/):
-./target/release/tinyasr-meeting \
-  --host 0.0.0.0 \
-  --port 8787 \
-  --models-dir models \
-  --threads 4
+# Hoặc build thủ công bằng Rust:
+cargo build --release --bin tinyasr-meeting
+./target/release/tinyasr-meeting --host 0.0.0.0 --port 8787 --models-dir models --threads 4
 ```
 
 Mở trình duyệt tại `http://127.0.0.1:8787/` để dùng giao diện **Agent Voice Văn Bản — Bản Beta Mới**.

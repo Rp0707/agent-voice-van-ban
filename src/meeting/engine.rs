@@ -1547,4 +1547,93 @@ impl<'pool> MeetingRoom<'pool> {
         o.push_str("]}");
         o
     }
+
+    /// Returns the latest committed utterance sequence number (0 if none yet).
+    pub fn latest_seq(&self) -> u64 {
+        self.utterances.last().map_or(0, |u| u.seq)
+    }
+
+    /// Returns total committed utterances in this room.
+    pub fn utterance_count(&self) -> usize {
+        self.utterances.len()
+    }
+
+    /// Returns registered speaker display names in this room.
+    pub fn speaker_names(&self) -> Vec<String> {
+        self.speakers.values().map(|s| s.speaker_name.clone()).collect()
+    }
+
+    /// Ultra-low-token incremental delta / summary formatter for AI agents (VNBot / MCP / LLM).
+    pub fn format_compact(&self, opts: &crate::meeting::compact::CompactOptions) -> crate::meeting::compact::CompactResult {
+        let partials = if opts.include_partial {
+            self.active_partials()
+        } else {
+            Vec::new()
+        };
+        crate::meeting::compact::compact_utterances(&self.utterances, &partials, opts)
+    }
+}
+
+impl ModelPool {
+    /// One-shot transcription of 16 kHz mono `f32` audio (used by OpenAI-compatible `/v1/audio/transcriptions`).
+    /// Supports explicit language (`vi`, `en`, `ja`, ...), `"auto"` via TinyLID, and optional prompt hotwords.
+    pub fn transcribe_16k(
+        &self,
+        samples_16k: &[f32],
+        lang: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if samples_16k.is_empty() {
+            return Ok((String::new(), self.default_lang().to_string()));
+        }
+        let chosen_lang = match lang.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+            Some(l) => l.to_string(),
+            None => {
+                let (_voiced, det) = self.detect_language(samples_16k);
+                match det {
+                    Some((l, p)) if p >= LID_MIN_CONFIDENCE => l,
+                    _ => self.default_lang().to_string(),
+                }
+            }
+        };
+        let (models, canon) = self.resolve_lang(&chosen_lang)?;
+        let opts = Options {
+            beam: DEFAULT_BEAM,
+            low_cpu: false,
+            ..Default::default()
+        };
+        let mut session = Session::new(models, &canon, opts)
+            .map_err(|e| alloc::format!("session init failed: {e:?}"))?;
+        if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            let phrases: Vec<(&str, f32)> = p
+                .split(|c| c == ',' || c == '\n' || c == ';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (s, 1.0f32))
+                .collect();
+            if !phrases.is_empty() {
+                session.set_context(&phrases, DEFAULT_CONTEXT_SCORE);
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for chunk in samples_16k.chunks(SAMPLE_RATE as usize) {
+            for ev in session.push(chunk) {
+                if let Event::Commit(words) = ev {
+                    let t = join_words(&words);
+                    if !t.trim().is_empty() {
+                        parts.push(t.trim().to_string());
+                    }
+                }
+            }
+        }
+        for ev in session.finish() {
+            if let Event::Commit(words) = ev {
+                let t = join_words(&words);
+                if !t.trim().is_empty() {
+                    parts.push(t.trim().to_string());
+                }
+            }
+        }
+        Ok((parts.join(" ").trim().to_string(), canon))
+    }
 }
