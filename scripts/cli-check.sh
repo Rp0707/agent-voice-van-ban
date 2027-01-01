@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Automated CLI verification gate (run before every git push).
+# Converts prose rules into hard automated checks so regressions fail fast.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "[1/6] Checking shell script syntax..."
+bash -n scripts/vnbot-start.sh scripts/vnbot-auto-setup.sh scripts/vnbot-meet-capture.sh scripts/cli-check.sh
+
+echo "[2/6] Checking JS/Node syntax..."
+node --check plugins/browser_bot/meet_webrtc_hook.js
+node --check plugins/node/tinyasr_meeting_plugin.mjs
+
+echo "[3/6] Checking Python syntax..."
+python3 -m py_compile plugins/python/tinyasr_meeting_plugin.py
+
+echo "[4/6] Validating VNBot plugin manifest & MCP JSON..."
+python3 -c '
+import json, pathlib
+p = json.loads(pathlib.Path("vnbot-plugin/plugin.json").read_text())
+m = json.loads(pathlib.Path("vnbot-plugin/mcp.json").read_text())
+assert p["name"] == "agent-voice-van-ban", "invalid plugin name"
+assert m["mcpServers"]["agent-voice-van-ban"]["type"] == "http", "must be streamable http"
+assert m["mcpServers"]["agent-voice-van-ban"]["url"].startswith("http://127.0.0.1:"), "must be loopback"
+'
+
+echo "[5/6] Checking docs/scripts for broken /tree/feat/ plugin URL..."
+if rg -n --glob '!cli-check.sh' "tree/feat/meeting-plugin/vnbot-plugin" AGENTS.md README.md scripts/ vnbot-plugin/ 2>/dev/null; then
+  echo "FAIL: Use #vnbot-plugin instead of /tree/feat/meeting-plugin/vnbot-plugin (VNBot splits slashes in /tree/)." >&2
+  exit 1
+fi
+
+echo "[6/6] Checking Linux binary & Rust tests..."
+if [[ -x bin/tinyasr-meeting ]]; then
+  ./bin/tinyasr-meeting --version
+fi
+if command -v cargo >/dev/null 2>&1; then
+  cargo test --quiet --lib meeting
+  cargo test --quiet --bin tinyasr-meeting
+fi
+
+echo "ALL CLI CHECKS PASSED!"
