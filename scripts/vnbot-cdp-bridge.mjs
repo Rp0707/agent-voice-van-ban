@@ -404,10 +404,22 @@ async function runOnce(cfg) {
           } else if (ws.readyState === 0 && ws._queue.length < 32) {
             ws._queue.push(pcm);
           }
+          // Auto-flush speaker after 1.2s of silence following real speech so short utterances commit immediately!
+          if (peak > 120) {
+            ws._hadSpeech = true;
+            if (ws._flushTimer) clearTimeout(ws._flushTimer);
+            ws._flushTimer = setTimeout(() => {
+              if (ws._hadSpeech && ws.readyState === 1) {
+                ws._hadSpeech = false;
+                ws.sendText('{"type":"flush"}');
+              }
+            }, 1200);
+          }
           forwardedFrames++;
           if (forwardedFrames === 1 || forwardedFrames % 25 === 0) {
+            const dbfs = peak > 0 ? (20 * Math.log10(peak / 32768)).toFixed(1) : "-inf";
             console.log(
-              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B, peak=${peak}/32767, rate=${meta.rate || 48000}) -> tinyasr-meeting (room=${meta.room || cfg.room})`
+              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B, peak=${peak} [${dbfs} dBFS], rate=${meta.rate || 16000}) -> tinyasr-meeting (room=${meta.room || cfg.room})`
             );
           }
         } catch (err) {
