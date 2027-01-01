@@ -1181,7 +1181,9 @@ fn handle_client(
                 drop_fillers: query.get("drop_fillers").map_or(true, |v| v != "0" && v != "false"),
                 dedup: query.get("dedup").map_or(true, |v| v != "0" && v != "false"),
                 include_timestamps: query.get("timestamps").map_or(true, |v| v != "0" && v != "false"),
-                include_partial: query.get("include_partial").is_some_and(|v| v == "1" || v == "true"),
+                include_partial: query
+                    .get("include_partial")
+                    .map_or(true, |v| v != "0" && v != "false"),
                 watch_keywords: query.get("watch").map(|s| split_csv(s)).unwrap_or_default(),
                 speakers: query.get("speakers").map(|s| split_csv(s)).unwrap_or_default(),
             };

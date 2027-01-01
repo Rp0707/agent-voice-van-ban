@@ -393,6 +393,11 @@ async function runOnce(cfg) {
         try {
           const { meta, b64 } = JSON.parse(msg.params.payload);
           const pcm = Buffer.from(b64, "base64");
+          let peak = 0;
+          for (let i = 0; i + 1 < pcm.length; i += 2) {
+            const v = Math.abs(pcm.readInt16LE(i));
+            if (v > peak) peak = v;
+          }
           const ws = getOrOpenAudioWs(meta);
           if (ws.readyState === 1) {
             ws.sendBinary(pcm);
@@ -402,7 +407,7 @@ async function runOnce(cfg) {
           forwardedFrames++;
           if (forwardedFrames === 1 || forwardedFrames % 25 === 0) {
             console.log(
-              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B) -> tinyasr-meeting (room=${meta.room || cfg.room})`
+              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B, peak=${peak}/32767, rate=${meta.rate || 48000}) -> tinyasr-meeting (room=${meta.room || cfg.room})`
             );
           }
         } catch (err) {
