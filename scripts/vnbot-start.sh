@@ -43,7 +43,13 @@ if [[ -z "$BIN" ]]; then
     DL_TMP="$ROOT_DIR/bin/.tinyasr-meeting.download"
     URL="https://github.com/$REPO/releases/latest/download/$ASSET"
     echo "[vnbot-start] Downloading prebuilt binary ($ASSET) — no Rust/cargo required..."
-    if curl -fsSL "$URL" -o "$DL_TMP" && chmod +x "$DL_TMP" && can_run_bin "$DL_TMP"; then
+    if ! (curl -fsSL "$URL" -o "$DL_TMP" && chmod +x "$DL_TMP" && can_run_bin "$DL_TMP"); then
+      FALLBACK_URL="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null | grep -oE "https://github.com/$REPO/releases/download/[^\"]+/$ASSET" | head -n 1 || true)"
+      if [[ -n "$FALLBACK_URL" ]]; then
+        curl -fsSL "$FALLBACK_URL" -o "$DL_TMP" && chmod +x "$DL_TMP" || true
+      fi
+    fi
+    if can_run_bin "$DL_TMP"; then
       mv -f "$DL_TMP" "$ROOT_DIR/bin/tinyasr-meeting"
       BIN="$ROOT_DIR/bin/tinyasr-meeting"
     else

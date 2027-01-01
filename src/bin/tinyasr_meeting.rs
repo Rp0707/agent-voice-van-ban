@@ -22,7 +22,7 @@ use tinyasr::meeting::{
 };
 
 const READER_HTML: &str = include_str!("../../web/meeting_reader.html");
-const BETA_VERSION: &str = "0.3.0-beta.1";
+const BETA_VERSION: &str = "0.3.1";
 const BETA_LABEL: &str = "BẢN BETA MỚI — VNBot & Low-Token Rust";
 const GITHUB_REPO_URL: &str = "https://github.com/Rp0707/agent-voice-van-ban";
 
