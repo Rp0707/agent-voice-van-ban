@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 /**
- * Zero-Dependency CDP Audio Bridge for Google Meet / Zoom / Teams (bypasses Meet CSP 100%!).
- * Works on ANY Node.js version (v16, v18, v20, v22+) — uses only built-in `node:net`, `node:http`, `node:crypto`.
+ * Zero-Dependency Browser-Level CDP Audio Bridge for Google Meet / Zoom / Teams.
+ *
+ * Key stability upgrades:
+ *   1. Connects to Chromium's BROWSER-level WebSocket (`GET /json/version` -> `/devtools/browser/...`)
+ *      and attaches via `Target.attachToTarget({ targetId, flatten: true })` with its own `sessionId`
+ *      — runs concurrently alongside VNBot's Playwright without getting kicked off (`CDP connection closed`)!
+ *   2. Automatic reconnect loop (every 2s) if the browser/tab reloads or disconnects.
+ *   3. Pure built-in `node:net` + `node:http` + `node:crypto` RFC 6455 WebSocket — works on Node 16/18/20/22+
+ *      with ZERO npm packages and ZERO global `WebSocket` dependency.
  *
  * Usage:
  *   node scripts/vnbot-cdp-bridge.mjs [--cdp http://127.0.0.1:9222] [--server ws://127.0.0.1:8787] [--room default] [--lang auto-turn]
@@ -39,11 +46,13 @@ function httpGetJson(urlStr, timeoutMs = 2000) {
   });
 }
 
-/** Pure RFC 6455 WebSocket client using only `node:net` + `node:crypto` (no global WebSocket needed). */
+/** Pure RFC 6455 WebSocket client using only `node:net` + `node:crypto` (Node 16+). */
 class MiniWebSocket extends EventEmitter {
   constructor(urlStr) {
     super();
     this.readyState = 0; // 0=CONNECTING, 1=OPEN, 3=CLOSED
+    this.closeCode = 0;
+    this.closeReason = "";
     const u = new URL(urlStr);
     const host = u.hostname || "127.0.0.1";
     const port = Number(u.port) || 80;
@@ -70,7 +79,7 @@ class MiniWebSocket extends EventEmitter {
     this.sock.on("error", (err) => this.emit("error", err));
     this.sock.on("close", () => {
       this.readyState = 3;
-      this.emit("close");
+      this.emit("close", this.closeCode, this.closeReason);
     });
   }
 
@@ -122,6 +131,10 @@ class MiniWebSocket extends EventEmitter {
       this._buf = this._buf.subarray(off + maskLen + len);
 
       if (opcode === 0x8) {
+        if (payload.length >= 2) {
+          this.closeCode = payload.readUInt16BE(0);
+          this.closeReason = payload.subarray(2).toString("utf8");
+        }
         this.close();
         return;
       } else if (opcode === 0x9) {
@@ -229,31 +242,35 @@ async function discoverCdpUrl(explicitUrl) {
       return `http://127.0.0.1:${p}`;
     } catch {}
   }
-  throw new Error("Could not find Chromium CDP port (tried 9222, 9223, 9224 and /proc). Pass --cdp http://127.0.0.1:<PORT>.");
+  throw new Error("No Chromium CDP port found (checked 9222-9224 & /proc). Pass --cdp http://127.0.0.1:<PORT>.");
 }
 
-async function main() {
-  const cfg = parseArgs();
+async function runOnce(cfg) {
   const cdpBase = await discoverCdpUrl(cfg.cdp);
-  console.log(`[cdp-bridge] Found Chromium CDP at ${cdpBase} (Node ${process.version})`);
-
   const targets = await httpGetJson(`${cdpBase}/json/list`, 3000);
   const page =
     targets.find((t) => t.type === "page" && String(t.url || "").includes(cfg.match)) ||
     targets.find((t) => t.type === "page" && /meet\.google|zoom\.us|teams\.microsoft/i.test(String(t.url || "")));
 
-  if (!page || !page.webSocketDebuggerUrl) {
-    throw new Error(`No open meeting tab matching '${cfg.match}' found in CDP targets.`);
+  if (!page) {
+    throw new Error(`No open meeting tab matching '${cfg.match}' found.`);
   }
-  console.log(`[cdp-bridge] Attaching to tab: ${page.title || page.url} (${page.url})`);
 
-  const cdpWs = new MiniWebSocket(page.webSocketDebuggerUrl);
-  let nextId = 1;
-  const sendCdp = (method, params = {}) => {
-    const id = nextId++;
-    cdpWs.sendText(JSON.stringify({ id, method, params }));
-    return id;
-  };
+  // Prefer BROWSER-level WebSocket (/json/version -> /devtools/browser/...) + Target.attachToTarget(flatten:true)
+  // so we NEVER collide with VNBot Playwright's page session!
+  let browserWsUrl = null;
+  try {
+    const ver = await httpGetJson(`${cdpBase}/json/version`, 2000);
+    if (ver && ver.webSocketDebuggerUrl) browserWsUrl = ver.webSocketDebuggerUrl;
+  } catch {}
+
+  const useBrowserFlatten = Boolean(browserWsUrl && page.id);
+  const wsUrl = useBrowserFlatten ? browserWsUrl : page.webSocketDebuggerUrl;
+  if (!wsUrl) throw new Error("No CDP webSocketDebuggerUrl available.");
+
+  console.log(
+    `[cdp-bridge] Connecting (${useBrowserFlatten ? "browser-flatten" : "page-direct"}, Node ${process.version}) -> tab: ${page.title || page.url}`
+  );
 
   const audioSockets = new Map();
   let forwardedFrames = 0;
@@ -296,54 +313,94 @@ async function main() {
     ${hookSource}
   `;
 
-  cdpWs.on("open", () => {
-    sendCdp("Runtime.enable");
-    sendCdp("Page.enable");
-    sendCdp("Runtime.addBinding", { name: "__tinyasrCdpSend" });
-    sendCdp("Page.addScriptToEvaluateOnNewDocument", { source: bootstrapJs });
-    sendCdp("Runtime.evaluate", { expression: bootstrapJs, returnByValue: false });
-    console.log("[cdp-bridge] CSP-safe CDP audio bridge active! Listening for Meet audio frames...");
-  });
+  return new Promise((resolve) => {
+    const cdpWs = new MiniWebSocket(wsUrl);
+    let nextId = 1;
+    let attachReqId = -1;
+    let sessionId = null;
 
-  cdpWs.on("message", (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(String(raw));
-    } catch {
-      return;
-    }
-    if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__tinyasrCdpSend") {
-      try {
-        const { meta, b64 } = JSON.parse(msg.params.payload);
-        const pcm = Buffer.from(b64, "base64");
-        const ws = getOrOpenAudioWs(meta);
-        if (ws.readyState === 1) {
-          ws.sendBinary(pcm);
-        } else if (ws.readyState === 0 && ws._queue.length < 32) {
-          ws._queue.push(pcm);
-        }
-        forwardedFrames++;
-        if (forwardedFrames === 1 || forwardedFrames % 50 === 0) {
-          console.log(`[cdp-bridge] Forwarded ${forwardedFrames} PCM frames to tinyasr-meeting (room=${meta.room || cfg.room})`);
-        }
-      } catch (err) {
-        console.error("[cdp-bridge] Bad frame:", err.message);
+    const sendCdp = (method, params = {}, sid = sessionId) => {
+      const id = nextId++;
+      const frame = sid ? { id, sessionId: sid, method, params } : { id, method, params };
+      cdpWs.sendText(JSON.stringify(frame));
+      return id;
+    };
+
+    const initTargetSession = () => {
+      sendCdp("Runtime.enable");
+      sendCdp("Page.enable");
+      sendCdp("Runtime.addBinding", { name: "__tinyasrCdpSend" });
+      sendCdp("Page.addScriptToEvaluateOnNewDocument", { source: bootstrapJs });
+      sendCdp("Runtime.evaluate", { expression: bootstrapJs, returnByValue: false });
+      console.log(
+        `[cdp-bridge] Active! (session=${sessionId || "direct"}) Listening for Meet audio frames...`
+      );
+    };
+
+    cdpWs.on("open", () => {
+      if (useBrowserFlatten) {
+        attachReqId = sendCdp("Target.attachToTarget", { targetId: page.id, flatten: true }, null);
+      } else {
+        initTargetSession();
       }
-    }
-  });
+    });
 
-  cdpWs.on("error", (err) => {
-    console.error("[cdp-bridge] CDP error:", err.message);
-  });
+    cdpWs.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (useBrowserFlatten && msg.id === attachReqId && msg.result?.sessionId) {
+        sessionId = msg.result.sessionId;
+        initTargetSession();
+        return;
+      }
+      if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__tinyasrCdpSend") {
+        try {
+          const { meta, b64 } = JSON.parse(msg.params.payload);
+          const pcm = Buffer.from(b64, "base64");
+          const ws = getOrOpenAudioWs(meta);
+          if (ws.readyState === 1) {
+            ws.sendBinary(pcm);
+          } else if (ws.readyState === 0 && ws._queue.length < 32) {
+            ws._queue.push(pcm);
+          }
+          forwardedFrames++;
+          if (forwardedFrames === 1 || forwardedFrames % 25 === 0) {
+            console.log(
+              `[cdp-bridge] Forwarded ${forwardedFrames} PCM chunks (${pcm.length}B) -> tinyasr-meeting (room=${meta.room || cfg.room})`
+            );
+          }
+        } catch (err) {
+          console.error("[cdp-bridge] Bad frame:", err.message);
+        }
+      }
+    });
 
-  cdpWs.on("close", () => {
-    console.log("[cdp-bridge] CDP connection closed.");
-    for (const ws of audioSockets.values()) ws.close();
-    process.exit(0);
+    cdpWs.on("error", (err) => {
+      console.error("[cdp-bridge] CDP error:", err.message);
+    });
+
+    cdpWs.on("close", (code, reason) => {
+      console.log(`[cdp-bridge] CDP closed (code=${code || 0}${reason ? `, reason=${reason}` : ""}). Will reconnect...`);
+      for (const ws of audioSockets.values()) ws.close();
+      resolve();
+    });
   });
 }
 
-main().catch((err) => {
-  console.error("[cdp-bridge] ERROR:", err.message);
-  process.exit(1);
-});
+async function main() {
+  const cfg = parseArgs();
+  while (true) {
+    try {
+      await runOnce(cfg);
+    } catch (err) {
+      console.error("[cdp-bridge] Retryable error:", err.message);
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
+main();
