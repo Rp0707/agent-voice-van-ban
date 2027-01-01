@@ -32,7 +32,18 @@ if rg -n --glob '!cli-check.sh' "tree/feat/meeting-plugin/vnbot-plugin" AGENTS.m
   exit 1
 fi
 
-echo "[6/6] Checking Linux binary & Rust tests..."
+echo "[6/7] Scanning tracked files for leaked API keys, passwords, or .env files..."
+if git ls-files | rg -i "(^|/)\.env(\.|$)|\.pem$|\.key$|\.p12$" 2>/dev/null; then
+  echo "FAIL: Sensitive file (.env / .pem / .key) is tracked in git!" >&2
+  exit 1
+fi
+if rg -n --glob '!models/**' --glob '!bin/**' --glob '!target/**' --glob '!scripts/cli-check.sh' \
+  "(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{25,}|whsec_[A-Za-z0-9]{12,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})" . 2>/dev/null; then
+  echo "FAIL: Potential API key or secret detected in repository!" >&2
+  exit 1
+fi
+
+echo "[7/7] Checking Linux binary & Rust tests..."
 if [[ -x bin/tinyasr-meeting ]]; then
   ./bin/tinyasr-meeting --version
 fi
