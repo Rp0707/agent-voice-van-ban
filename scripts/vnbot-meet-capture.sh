@@ -45,8 +45,8 @@ fi
 
 echo "[vnbot-meet-capture] Streaming system/Meet audio (${SOURCE:-default}) -> ${SERVER}/ws/audio (room=${ROOM}, lang=${LANG})"
 
-"${REC_CMD[@]}" | python3 - "$SERVER" "$ROOM" "$SPEAKER" "$NAME" "$LANG" <<'PY'
-import base64, hashlib, os, socket, struct, sys, urllib.parse
+"${REC_CMD[@]}" | python3 -c '
+import base64, os, socket, struct, sys, urllib.parse
 
 server, room, speaker, name, lang = sys.argv[1:6]
 u = urllib.parse.urlparse(server)
@@ -103,4 +103,4 @@ except (KeyboardInterrupt, BrokenPipeError):
     pass
 finally:
     sock.close()
-PY
+' "$SERVER" "$ROOM" "$SPEAKER" "$NAME" "$LANG"
